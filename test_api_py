@@ -1,0 +1,41 @@
+import requests
+import json
+
+r = requests.get("https://api.toobit.com/quote/v1/contract/ticker/24hr", timeout=15)
+data = r.json()
+
+print("Type:", type(data))
+
+# اگر لیست بود
+if isinstance(data, list):
+    print("Total items:", len(data))
+    if data:
+        print("\n--- Sample item keys ---")
+        print(list(data[0].keys()))
+        print("\n--- Sample item ---")
+        print(json.dumps(data[0], indent=2, ensure_ascii=False))
+        
+        # چک کنیم چند تا بالای ۷٪ داریم
+        count_7pct = 0
+        count_2pct = 0
+        for item in data:
+            pct = item.get("priceChangePercent") or item.get("priceChange") or item.get("change") or 0
+            try:
+                pct = float(pct)
+            except:
+                pct = 0
+            if abs(pct) >= 7:
+                count_7pct += 1
+            if abs(pct) >= 2:
+                count_2pct += 1
+        print(f"\nAbove 7%: {count_7pct}")
+        print(f"Above 2%: {count_2pct}")
+
+# اگر دیکشنری بود
+elif isinstance(data, dict):
+    print("Top-level keys:", list(data.keys()))
+    for key in data:
+        if isinstance(data[key], list) and data[key]:
+            print(f"\n--- Sample from '{key}' ---")
+            print(json.dumps(data[key][0], indent=2, ensure_ascii=False))
+            break
