@@ -17,7 +17,7 @@ from analysis import generate_signal, get_sr_levels, atr, candle_values
 from btc_context import fetch_btc_context
 from watchlist import get_symbols
 from market import get_futures_symbols
-from ai_engine import ai_brain  # ⭐ اضافه شدن موتور هوش مصنوعی
+from ai_engine import ai_brain  # ⭐ موتور هوش مصنوعی
 from tracker import (
     register_signal,
     check_all_trades,
@@ -106,6 +106,48 @@ def safe_list(value):
 # ============================================================
 
 SYMBOLS = get_symbols()
+
+# ============================================================
+# DYNAMIC SYMBOL DISCOVERY (For Pump/Dump hunting)
+# ============================================================
+
+def get_dynamic_symbols():
+    try:
+        response = requests.get(TOOBIT_TICKER_24H_URL, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        
+        items = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            for key in ("data", "result"):
+                if isinstance(data.get(key), list):
+                    items = data[key]
+                    break
+
+        dynamic_symbols = set()
+        for item in items:
+            symbol = item.get('symbol', '')
+            change = safe_number(item.get('priceChangePercent', 0))
+            volume = safe_number(item.get('quoteVolume', 0))
+            
+            # شرط‌های ما: تغییر بالای ۷ درصد و حجم بالای ۱ میلیون دلار
+            if change is not None and abs(change) >= 7.0 and volume > 1000000:
+                # تبدیل فرمت ارز به فرمت فیوچرز توبیت (مثلاً BTCUSDT به BTC-SWAP-USDT)
+                if symbol.endswith('USDT') and not symbol.endswith('-SWAP-USDT'):
+                    sym = symbol.replace('USDT', '-SWAP-USDT')
+                elif symbol.endswith('-SWAP-USDT'):
+                    sym = symbol
+                else:
+                    continue
+                dynamic_symbols.add(sym)
+        
+        logger.info("DYNAMIC_SCANNER | Found %d pumping/dumping symbols", len(dynamic_symbols))
+        return list(dynamic_symbols)
+    except Exception as e:
+        logger.error(f"DYNAMIC_SCANNER_ERROR | {e}")
+        return []
 
 INTERVALS = {
     "1d": "1d",
@@ -563,7 +605,7 @@ def log_strategy_details(symbol, result):
         parts = []
         for strategy in ("TREND_FOLLOWING", "PULLBACK", "BREAKOUT", 
                          "REVERSAL", "RANGE_TRADING", "BB_REVERSION", "FAST_TREND", 
-                         "SR_BREAKOUT", "SR_REJECTION", 
+                         "SR_BREAKOUT", "SR_REJECTION", "SINA_STRATEGY", 
                          "AMD_STRATEGY"):
             value = diagnostics.get(strategy)
             if value is None:
@@ -742,12 +784,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else "⏱ تایم‌اوت بستن خودکار: غیرفعال"
     )
     await update.effective_message.reply_text(
-        f"🤖 CryptoBot فعال است (نسخه AI).\n"
-        f"📊 تعداد ارزهای در حال اسکن: {len(SYMBOLS)}\n"
+        f"🤖 CryptoBot فعال است (نسخه AI + اسکنر داینامیک).\n"
+        f"📊 تعداد ارزهای پایه: {len(SYMBOLS)}\n"
+        f"🚀 اسکنر پامپ/دامپ: فعال (هر بار اسکن بازار بررسی می‌شود)\n"
         f"{timeout_status}\n\n"
         "دستورات:\n"
         "/price - قیمت BTC و SOL\n"
-        "/signal - بررسی سیگنال‌های HIGH\n"
+        "/signal - اسکن کل بازار و بررسی سیگنال‌ها\n"
         "/register - دریافت سیگنال خودکار\n"
         "/stats - آمار تریدها\n"
         "/open - لیست معاملات باز\n"
@@ -779,17 +822,26 @@ async def price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(message, parse_mode="HTML")
 
 # ============================================================
-# /SIGNAL
+# /SIGNAL (UPDATED WITH DYNAMIC SCANNER)
 # ============================================================
 
 async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        f"🔎 در حال بررسی {len(SYMBOLS)} ارز...\n"
-        "Daily → 4H → 1H → 15M → 5M\n\n"
-        "فقط سیگنال‌های HIGH با امتیاز بالا.\n"
-        "خبرهای بحرانی و روند بیت‌کوین بررسی می‌شوند.\n"
-        "هوش مصنوعی سیگنال‌ها را فیلتر می‌کند.\n"
+        "🔎 در حال شناسایی ارزهای پامپی از کل بازار...\n"
+        "سپس بررسی Daily → 4H → 1H → 15M → 5M\n\n"
         "این کار ممکن است چند دقیقه طول بکشد."
+    )
+
+    # ۱. دریافت ارزهای پامپی از API
+    dynamic_syms = await asyncio.to_thread(get_dynamic_symbols)
+    
+    # ۲. ترکیب لیست ثابت قبلی با لیست جدید و حذف تکراری‌ها
+    scan_list = list(set(SYMBOLS + dynamic_syms))
+    
+    await update.effective_message.reply_text(
+        f"📊 تعداد ارزهای کشف‌شده برای بررسی: {len(scan_list)} ارز\n"
+        f"(از این تعداد {len(dynamic_syms)} ارز پامپی/دامپی جدید کشف شد)\n"
+        "شروع تحلیل..."
     )
 
     btc_context = await asyncio.to_thread(fetch_btc_context, get_klines)
@@ -798,9 +850,13 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     blocked_by_news = 0
     registration_failed = 0
 
-    for symbol in SYMBOLS:
+    # ۳. اسکن لیست ترکیبی
+    for symbol in scan_list:
         try:
             result, blocked, note = await prepare_signal(symbol, btc_context)
+            
+            # ⚠️ توقف کوتاه برای جلوگیری از بلاک شدن IP توسط صرافی (Rate Limit)
+            await asyncio.sleep(0.5)
 
             if result is None:
                 continue
@@ -826,14 +882,14 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if found == 0:
         await update.effective_message.reply_text(
             f"⏳ هیچ سیگنال HIGH جدیدی برای ارسال پیدا نشد.\n"
-            f"🔍 تعداد ارزهای بررسی‌شده: {len(SYMBOLS)}\n"
+            f"🔍 تعداد ارزهای بررسی‌شده: {len(scan_list)}\n"
             f"⛔ مسدودشده (AI/خبر/تکراری): {blocked_by_news}\n"
             f"📌 ثبت ناموفق: {registration_failed}\n\n"
             "جزئیات تشخیص در لاگ Belmo ثبت شد."
         )
 
 # ============================================================
-# AUTOMATIC SIGNAL SCANNER
+# AUTOMATIC SIGNAL SCANNER (UPDATED WITH DYNAMIC SCANNER)
 # ============================================================
 
 async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
@@ -842,16 +898,25 @@ async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
         return
 
     async with _scan_lock:
-        logger.info("Starting automatic market scan across %s symbols", len(SYMBOLS))
+        logger.info("Starting automatic market scan")
+
+        # ۱. دریافت ارزهای پامپی از API
+        dynamic_syms = await asyncio.to_thread(get_dynamic_symbols)
+        scan_list = list(set(SYMBOLS + dynamic_syms))
+        
+        logger.info("AUTO_SCAN | Target symbols: %s (Dynamic: %s)", len(scan_list), len(dynamic_syms))
 
         btc_context = await asyncio.to_thread(fetch_btc_context, get_klines)
 
         found = 0
         blocked_by_news = 0
 
-        for symbol in SYMBOLS:
+        for symbol in scan_list:
             try:
                 result, blocked, note = await prepare_signal(symbol, btc_context)
+
+                # توقف کوتاه برای جلوگیری از بلاک شدن
+                await asyncio.sleep(0.5)
 
                 if result is None:
                     continue
