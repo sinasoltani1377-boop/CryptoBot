@@ -1,9 +1,5 @@
 # ============================================================
-# CryptoBot - Analysis Engine v32
-#
-# v30: AMD_STRATEGY
-# v31: SESSION_LIQUIDITY
-# v32: REMOVED SESSION_LIQUIDITY & LIQUIDITY_SWEEP (per user request)
+# CryptoBot - Analysis Engine v33 (Added SINA_STRATEGY)
 # ============================================================
 
 from __future__ import annotations
@@ -1145,6 +1141,59 @@ def find_rejection_at_sr(candles, sr_levels, direction):
 # STRATEGIES
 # ============================================================
 
+def detect_sina_strategy(h1, m15, m5, direction):
+    """
+    استراتژی سینا: شکار پامپ‌های زودهنگام (لانگ) و شکار دامپ یا اتمام پامپ (شورت)
+    """
+    if len(h1) < 24 or len(m15) < 20 or len(m5) < 5:
+        return {"valid": False, "reason": "INSUFFICIENT_DATA"}
+
+    # محاسبه درصد تغییر قیمت در ۲۴ ساعت گذشته (بر اساس ۲۴ کندل ۱ ساعته)
+    old_price = candle_values(h1[-24])[0]  # قیمت باز شدن ۲۴ ساعت پیش
+    current_price = candle_values(h1[-1])[3]
+    
+    if old_price <= 0:
+        return {"valid": False, "reason": "INVALID_PRICE"}
+    
+    change_24h = ((current_price - old_price) / old_price) * 100
+    rsi_15 = rsi(m15, 14)
+    
+    # فیلتر حجم (حرکت باید با پول واقعی همراه باشد)
+    if not volume_spike(m15, 1.3, 20):
+        return {"valid": False, "reason": "NO_VOLUME_SPIKE"}
+
+    if direction == "LONG":
+        # شکار پامپ زودهنگام: بین ۷ تا ۲۰ درصد رشد
+        if change_24h < 7.0 or change_24h > 20.0:
+            return {"valid": False, "reason": f"OUT_OF_PUMP_RANGE({change_24h:.1f}%)"}
+        if rsi_15 > 80:
+            return {"valid": False, "reason": "RSI_OVERBOUGHT"}
+        if rsi_15 < 55:
+            return {"valid": False, "reason": "RSI_NOT_MOMENTUM"}
+        
+        if not entry_trigger_5m(m5, direction):
+            return {"valid": False, "reason": "5M_TRIGGER"}
+        
+    elif direction == "SHORT":
+        # شکار دامپ (ریزش شروع شده) یا اتمام پامپ (رشد بیش از حد)
+        is_pump_exhaustion = change_24h >= 25.0 and rsi_15 > 75
+        is_dump_start = change_24h <= -7.0 and rsi_15 < 45
+        
+        if not (is_pump_exhaustion or is_dump_start):
+            return {"valid": False, "reason": f"OUT_OF_DUMP_RANGE({change_24h:.1f}%)"}
+        
+        if not entry_trigger_5m(m5, direction):
+            return {"valid": False, "reason": "5M_TRIGGER"}
+    else:
+        return {"valid": False, "reason": "INVALID_DIRECTION"}
+
+    score = 9
+    if volume_spike(m15, 1.8, 20): score += 1
+    if abs(change_24h) > 15: score += 1
+    
+    return {"valid": True, "reason": "VALID", "score": min(score, 12), "mtf": True, "change_24h": change_24h}
+
+
 def detect_trend_following(h1, m15, m5, direction):
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
     structure = market_structure(h1)
@@ -1486,7 +1535,7 @@ def detect_amd(h1, m15, m5, direction):
 # ============================================================
 
 def context_allows(strategy, daily, h4, direction, h4_adx):
-    if strategy in ("FAST_TREND", "AMD_STRATEGY"):
+    if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY"):
         return True
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
     daily_opp = daily in ("BULLISH", "BEARISH") and daily != expected
@@ -1525,7 +1574,7 @@ def btc_filter(direction, btc_context, strategy=""):
         return "ALLOW"
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
 
-    if strategy in ("FAST_TREND", "AMD_STRATEGY"):
+    if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY"):
         btc_m15 = btc_context.get("m15") or "RANGE"
         if btc_m15 in ("BULLISH", "BEARISH") and btc_m15 != expected:
             return "BLOCK"
@@ -1579,7 +1628,45 @@ def calculate_trade_levels(h1, m5, direction, strategy="DEFAULT"):
         return _calc_fast_trend_levels(h1, m5, direction, entry)
     if strategy == "AMD_STRATEGY":
         return _calc_amd_levels(h1, m5, direction, entry)
+    if strategy == "SINA_STRATEGY":
+        return _calc_sina_levels(h1, m5, direction, entry)
     return _calc_trend_levels(h1, m5, direction, entry)
+
+
+def _calc_sina_levels(h1, m5, direction, entry):
+    atr_1h = atr(h1, 14)
+    atr_5m = atr(m5, 14) if len(m5) >= 15 else atr_1h / 12
+    
+    if atr_1h <= 0:
+        return None
+    
+    # حد ضرر بر اساس ATR (بافر برای نوسانات شدید پامپ)
+    sl_dist = max(atr_1h * 1.5, atr_5m * 4.0)
+    max_sl_dist = entry * 0.03 # حداکثر ۳ درصد ریسک
+    sl_dist = min(sl_dist, max_sl_dist)
+    
+    if direction == "LONG":
+        sl = entry - sl_dist
+        tp1 = entry + sl_dist * 1.0
+        tp2 = entry + sl_dist * 1.5
+        tp3 = entry + sl_dist * 2.0
+        if not (sl < entry < tp1 < tp2 < tp3): return None
+    else:
+        sl = entry + sl_dist
+        tp1 = entry - sl_dist * 1.0
+        tp2 = entry - sl_dist * 1.5
+        tp3 = entry - sl_dist * 2.0
+        if not (sl > entry > tp1 > tp2 > tp3): return None
+        
+    return {
+        "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        "risk": sl_dist,
+        "rr": "1:1.0/1:1.5/1:2.0",
+        "trail_mode": "BREAKEVEN_AT_TP1",
+        "breakeven_at_tp1": True,
+        "sl_source": "sina_atr",
+        "tp_source": "sina_r_multiple",
+    }
 
 
 def _calc_trend_levels(h1, m5, direction, entry):
@@ -1850,11 +1937,12 @@ def run_strategy(name, h1, m15, m5, direction):
     if name == "SR_BREAKOUT": return detect_sr_breakout(h1, m15, m5, direction)
     if name == "SR_REJECTION": return detect_sr_rejection(h1, m15, m5, direction)
     if name == "AMD_STRATEGY": return detect_amd(h1, m15, m5, direction)
+    if name == "SINA_STRATEGY": return detect_sina_strategy(h1, m15, m5, direction)
     return {"valid": False, "reason": "UNKNOWN_STRATEGY"}
 
 
 # ============================================================
-# MAIN ENGINE (v32 - Removed SESSION_LIQUIDITY & LIQUIDITY_SWEEP)
+# MAIN ENGINE (v33 - Added SINA_STRATEGY)
 # ============================================================
 
 def generate_signal(daily, h4, h1, m15, m5,
@@ -1882,11 +1970,11 @@ def generate_signal(daily, h4, h1, m15, m5,
 
     if adx1 < 22:
         strategy_names = ["BB_REVERSION", "RANGE_TRADING", "REVERSAL",
-                          "FAST_TREND", "SR_REJECTION", "SR_BREAKOUT", "AMD_STRATEGY"]
+                          "FAST_TREND", "SR_REJECTION", "SR_BREAKOUT", "AMD_STRATEGY", "SINA_STRATEGY"]
         logger.info("REGIME_SWITCH | MARKET | RANGING (ADX=%.1f)", adx1)
     else:
         strategy_names = ["BREAKOUT", "REVERSAL", "FAST_TREND",
-                          "SR_BREAKOUT", "SR_REJECTION", "AMD_STRATEGY"]
+                          "SR_BREAKOUT", "SR_REJECTION", "AMD_STRATEGY", "SINA_STRATEGY"]
         logger.info("REGIME_SWITCH | MARKET | TRENDING (ADX=%.1f)", adx1)
 
     diagnostics = {}
@@ -1939,8 +2027,8 @@ def generate_signal(daily, h4, h1, m15, m5,
         return no_trade("NO_VALID_STRATEGY", daily_dir, h4_dir, h1_dir,
                         None, diagnostics, metrics, btc=btc_context)
 
-    priority = {"AMD_STRATEGY": 8, "SR_BREAKOUT": 7, 
-                "BREAKOUT": 6, "SR_REJECTION": 5, 
+    priority = {"SINA_STRATEGY": 9, "AMD_STRATEGY": 8, 
+                "SR_BREAKOUT": 7, "BREAKOUT": 6, "SR_REJECTION": 5, 
                 "BB_REVERSION": 5, "FAST_TREND": 4, "RANGE_TRADING": 3, "REVERSAL": 2}
     high_candidates = []
     rejection_reasons = []
@@ -1983,6 +2071,8 @@ def generate_signal(daily, h4, h1, m15, m5,
             high = score >= 9 and cm["confirmation"]
         elif sn == "AMD_STRATEGY":
             high = score >= 9 and cm["confirmation"]
+        elif sn == "SINA_STRATEGY":
+            high = score >= 9 and cm["confirmation"]
         else:
             high = False
 
@@ -1990,7 +2080,8 @@ def generate_signal(daily, h4, h1, m15, m5,
             failed = []
             min_score = {"BREAKOUT": 9, "REVERSAL": 9, "RANGE_TRADING": 8,
                          "BB_REVERSION": 8, "FAST_TREND": 10,
-                         "SR_BREAKOUT": 9, "SR_REJECTION": 9, "AMD_STRATEGY": 9}.get(sn, 999)
+                         "SR_BREAKOUT": 9, "SR_REJECTION": 9, "AMD_STRATEGY": 9,
+                         "SINA_STRATEGY": 9}.get(sn, 999)
             if score < min_score: failed.append(f"SCORE={score}<{min_score}")
             if not cm["confirmation"]: failed.append("NO_5M_CONFIRMATION")
             if sn == "BREAKOUT":
