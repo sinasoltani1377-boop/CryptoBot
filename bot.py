@@ -1845,6 +1845,45 @@ async def open_trades_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 # ============================================================
 # /CLOSE <id> — manual close
 # ============================================================
+async def test_api_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.effective_message.reply_text("⏳ در حال تست API توبیت...")
+    try:
+        r = requests.get(TOOBIT_TICKER_24H_URL, timeout=15)
+        data = r.json()
+        
+        text = f"📡 Status: {r.status_code}\n📦 Type: {type(data)}\n\n"
+        
+        items = []
+        if isinstance(data, list):
+            items = data
+            text += f"📊 Total items: {len(data)}\n"
+        elif isinstance(data, dict):
+            text += f"🔑 Keys: {list(data.keys())}\n"
+            for k in data:
+                if isinstance(data[k], list):
+                    items = data[k]
+                    text += f"📊 Length of '{k}': {len(items)}\n"
+                    break
+        
+        if items:
+            text += f"\n📝 First item keys:\n{list(items[0].keys())}\n\n"
+            text += f"🔍 First item:\n{str(items[0])[:500]}"
+            
+            # چک کردن تعداد ارزهای بالای ۷ درصد
+            count_7pct = 0
+            for item in items:
+                pct = item.get("priceChangePercent") or item.get("priceChange") or item.get("change") or 0
+                try:
+                    pct = float(pct)
+                    if abs(pct) >= 7.0: count_7pct += 1
+                except: pass
+            text += f"\n\n🔥 Above 7%: {count_7pct}"
+        else:
+            text += "\n❌ No list found in response."
+            
+        await msg.edit_text(text[:4000])
+    except Exception as e:
+        await msg.edit_text(f"❌ Error: {e}")
 async def close_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.effective_message.reply_text(
@@ -1962,6 +2001,7 @@ def main():
     application = Application.builder().token(TOKEN).build()
 
     # ---- Commands ----
+    application.add_handler(CommandHandler("test_api", test_api_command))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("price", price))
     application.add_handler(CommandHandler("signal", signal))
