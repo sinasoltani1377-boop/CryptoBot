@@ -110,31 +110,29 @@ SYMBOLS = get_symbols()
 # ============================================================
 # DYNAMIC SYMBOL DISCOVERY (For Pump/Dump hunting)
 # ============================================================
-
 def get_dynamic_symbols():
     try:
         response = requests.get(TOOBIT_TICKER_24H_URL, timeout=15)
         response.raise_for_status()
         data = response.json()
         
-        items = []
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            for key in ("data", "result"):
-                if isinstance(data.get(key), list):
-                    items = data[key]
-                    break
+        if not isinstance(data, list):
+            logger.warning("DYNAMIC_SCANNER | API did not return a list")
+            return []
 
         dynamic_symbols = set()
-        for item in items:
-            symbol = item.get('symbol', '')
-            change = safe_number(item.get('priceChangePercent', 0))
-            volume = safe_number(item.get('quoteVolume', 0))
+        for item in data:
+            symbol = item.get('s') or item.get('si') or ''
             
-            # شرط‌های ما: تغییر بالای ۷ درصد و حجم بالای ۱ میلیون دلار
-            if change is not None and abs(change) >= 7.0 and volume > 1000000:
-                # تبدیل فرمت ارز به فرمت فیوچرز توبیت (مثلاً BTCUSDT به BTC-SWAP-USDT)
+            # فیلد pcp همان درصد تغییر است اما به صورت اعشار (0.07 = 7 درصد)
+            change_dec = safe_number(item.get('pcp', 0))
+            change_pct = change_dec * 100 if change_dec is not None else 0
+            
+            # فیلد qv همان حجم به دلار (USDT) است
+            volume = safe_number(item.get('qv', 0))
+            
+            # شرط: تغییر بالای ۷ درصد و حجم بالای ۱ میلیون دلار
+            if abs(change_pct) >= 7.0 and volume > 1000000:
                 if symbol.endswith('USDT') and not symbol.endswith('-SWAP-USDT'):
                     sym = symbol.replace('USDT', '-SWAP-USDT')
                 elif symbol.endswith('-SWAP-USDT'):
