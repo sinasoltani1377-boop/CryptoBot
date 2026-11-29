@@ -1968,15 +1968,9 @@ def generate_signal(daily, h4, h1, m15, m5,
     h4_adx = adx(h4c)
     vol = volume_spike(m15c, 1.50, 20)
 
-    if adx1 < 22:
-        strategy_names = ["BB_REVERSION", "RANGE_TRADING", "REVERSAL",
-                          "FAST_TREND", "SR_REJECTION", "SR_BREAKOUT", "AMD_STRATEGY", "SINA_STRATEGY"]
-        logger.info("REGIME_SWITCH | MARKET | RANGING (ADX=%.1f)", adx1)
-    else:
-        strategy_names = ["BREAKOUT", "REVERSAL", "FAST_TREND",
-                          "SR_BREAKOUT", "SR_REJECTION", "AMD_STRATEGY", "SINA_STRATEGY"]
-        logger.info("REGIME_SWITCH | MARKET | TRENDING (ADX=%.1f)", adx1)
-
+    # فقط استراتژی سینا فعال است
+    strategy_names = ["SINA_STRATEGY"]
+    logger.info("REGIME_SWITCH | MARKET | ONLY SINA_STRATEGY ENABLED (ADX=%.1f)", adx1)
     diagnostics = {}
     metrics = {"15m_rsi": rsi15, "adx_1h": adx1, "adx_15m": adx15,
                "mtf_confirmation": False, "volume_spike": bool(vol),
