@@ -44,7 +44,7 @@ TRACKER_INTERVAL = 30
 NEWS_BLOCK_MINUTES = 120
 NEWS_FETCH_LIMIT = 50
 
-DEFAULT_LEVERAGE = 20
+DEFAULT_LEVERAGE = 10
 DEFAULT_MARGIN_USDT = 10.0
 
 # ============================================================
