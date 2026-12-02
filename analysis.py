@@ -902,7 +902,109 @@ def detect_hajra_strategy(h1, m15, m5, direction):
     if direction == "LONG" and r < 30: s += 1
     if direction == "SHORT" and r > 70: s += 1
     return {"valid": True, "reason": f"VALID_HAJRA_{direction}", "score": min(s, 12), "mtf": True, "vol_ratio": round(vr, 2), "rsi": round(r, 1)}
+def detect_range_trading(h1, m15, m5, direction):
+    """
+    RANGE_TRADING v2 - Improved with ADX filter, anti-breakout, volume spike checks
+    """
+    direction = str(direction).upper()
+    if direction not in ("LONG", "SHORT"):
+        return {"valid": False, "reason": "INVALID_DIRECTION"}
 
+    if len(m15) < 55 or len(h1) < 30:
+        return {"valid": False, "reason": "INSUFFICIENT_DATA"}
+
+    adx_val = adx(h1, 14)
+    if adx_val > 25:
+        return {"valid": False, "reason": f"ADX_TOO_HIGH({adx_val:.1f})"}
+
+    m15c = m15[:-1]
+    m5c = m5[:-1]
+    if len(m15c) < 50 or len(m5c) < 21:
+        return {"valid": False, "reason": "INSUFFICIENT_CLOSED"}
+
+    range_candles = m15c[-50:]
+    r_high = max(highs(range_candles))
+    r_low = min(lows(range_candles))
+    if r_low <= 0 or r_high <= r_low:
+        return {"valid": False, "reason": "INVALID_RANGE"}
+
+    rng = r_high - r_low
+    width_pct = (rng / r_low) * 100
+    if width_pct < 2.0 or width_pct > 12.0:
+        return {"valid": False, "reason": f"RANGE_WIDTH_OUT({width_pct:.1f}%)"}
+
+    tol_h = r_high * 0.003
+    tol_l = r_low * 0.003
+    touches_high = sum(1 for h in highs(range_candles) if h >= r_high - tol_h)
+    touches_low = sum(1 for l in lows(range_candles) if l <= r_low + tol_l)
+    if touches_high < 2 or touches_low < 2:
+        return {"valid": False, "reason": f"FEW_TOUCHES(H:{touches_high}/L:{touches_low})"}
+
+    live = m5[-1]
+    _, lc_h, lc_l, lc_c, lc_v = candle_values(live)
+    live_rng = lc_h - lc_l
+    if live_rng <= 0:
+        return {"valid": False, "reason": "ZERO_RANGE"}
+    br = body_ratio(live)
+
+    if (lc_c > r_high or lc_c < r_low) and br > 0.6:
+        return {"valid": False, "reason": "BREAKOUT_IN_PROGRESS"}
+
+    if not (r_low * 0.998 <= lc_c <= r_high * 1.002):
+        return {"valid": False, "reason": "PRICE_OUTSIDE_RANGE"}
+
+    avg_vol = sum(volumes(m5c)[-20:]) / 20
+    if avg_vol > 0 and lc_v > avg_vol * 2.5:
+        return {"valid": False, "reason": f"VOLUME_SPIKE({lc_v/avg_vol:.1f}x)"}
+
+    rsi_val = rsi(m5c, 14)
+    lw_pct = lower_wick(live) / live_rng
+    uw_pct = upper_wick(live) / live_rng
+
+    if direction == "LONG":
+        dist_sup = ((lc_c - r_low) / r_low) * 100
+        if dist_sup > 1.2:
+            return {"valid": False, "reason": f"NOT_NEAR_SUPPORT({dist_sup:.2f}%)"}
+        if lw_pct < 0.4:
+            return {"valid": False, "reason": f"WEAK_LOWER_WICK({lw_pct:.2f})"}
+        if not (bullish(live) or br < 0.2):
+            return {"valid": False, "reason": "NOT_BULLISH_OR_DOJI"}
+        if rsi_val >= 45:
+            return {"valid": False, "reason": f"RSI_NOT_OVERSOLD({rsi_val:.1f})"}
+
+        score = 7
+        if touches_high >= 3 and touches_low >= 3: score += 1
+        if rsi_val < 32: score += 1
+        if lw_pct > 0.55: score += 1
+        if 3.0 <= width_pct <= 8.0: score += 1
+
+        return {
+            "valid": True, "reason": "VALID_RANGE_LONG", "score": min(score, 11),
+            "mtf": True, "range_high": r_high, "range_low": r_low,
+            "rsi": round(rsi_val, 1), "width_pct": round(width_pct, 2),
+        }
+    else:
+        dist_res = ((r_high - lc_c) / r_high) * 100
+        if dist_res > 1.2:
+            return {"valid": False, "reason": f"NOT_NEAR_RESISTANCE({dist_res:.2f}%)"}
+        if uw_pct < 0.4:
+            return {"valid": False, "reason": f"WEAK_UPPER_WICK({uw_pct:.2f})"}
+        if not (bearish(live) or br < 0.2):
+            return {"valid": False, "reason": "NOT_BEARISH_OR_DOJI"}
+        if rsi_val <= 55:
+            return {"valid": False, "reason": f"RSI_NOT_OVERBOUGHT({rsi_val:.1f})"}
+
+        score = 7
+        if touches_high >= 3 and touches_low >= 3: score += 1
+        if rsi_val > 68: score += 1
+        if uw_pct > 0.55: score += 1
+        if 3.0 <= width_pct <= 8.0: score += 1
+
+        return {
+            "valid": True, "reason": "VALID_RANGE_SHORT", "score": min(score, 11),
+            "mtf": True, "range_high": r_high, "range_low": r_low,
+            "rsi": round(rsi_val, 1), "width_pct": round(width_pct, 2),
+        }
 # ==================== HTF CONTEXT ====================
 def context_allows(strategy, daily, h4, direction, h4_adx):
     if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY", "HAJRA_STRATEGY"):
@@ -1081,28 +1183,58 @@ def _calc_amd_levels(h1, m5, direction, entry):
         tp1 = entry - r * 2.0; tp2 = entry - r * 3.0; tp3 = entry - r * 4.0
         if not (sl > entry > tp1 > tp2 > tp3): return None
     return {**base, "tp1": tp1, "tp2": tp2, "tp3": tp3, "rr": "1:2/1:3/1:4"}
-
 def _calc_range_levels(h1, m5, direction, entry):
-    ri = detect_range_condition(h1, 40, 2)
-    if not ri["is_range"]: return None
-    rh, rl, rm = ri["high"], ri["low"], ri["mid"]
-    rng = rh - rl; a1 = atr(h1, 14)
-    if a1 <= 0 or rng <= 0: return None
-    buf = a1 * 0.3
-    if direction == "LONG":
-        sl = rl - buf; r = entry - sl
-        if r <= 0: return None
-        tp1, tp2, tp3 = rm, rl + rng * 0.75, rh - buf
-        if not (sl < entry < tp1 < tp2 < tp3): return None
-        if r / entry > 0.05: return None
-    else:
-        sl = rh + buf; r = sl - entry
-        if r <= 0: return None
-        tp1, tp2, tp3 = rm, rh - rng * 0.75, rl + buf
-        if not (sl > entry > tp1 > tp2 > tp3): return None
-        if r / entry > 0.05: return None
-    return {"entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3, "risk": r, "rr": "1:2", "trail_mode": "BREAKEVEN_AT_TP1", "breakeven_at_tp1": True, "range_high": rh, "range_low": rl, "range_mid": rm}
+    """SL/TP for RANGE_TRADING v2"""
+    if len(h1) < 55:
+        return None
 
+    h1c = h1[:-1]
+    range_candles = h1c[-50:]
+    r_high = max(highs(range_candles))
+    r_low = min(lows(range_candles))
+
+    if r_low <= 0 or r_high <= r_low:
+        return None
+
+    rng = r_high - r_low
+    a1 = atr(h1, 14)
+    if a1 <= 0:
+        return None
+
+    buf = a1 * 0.5
+
+    if direction == "LONG":
+        sl = r_low - buf
+        risk = entry - sl
+        if risk <= 0 or risk > entry * 0.05:
+            return None
+        tp1 = r_low + rng * 0.4
+        tp2 = r_low + rng * 0.7
+        tp3 = r_high - buf * 0.5
+        if not (sl < entry < tp1 < tp2 < tp3):
+            return None
+    else:
+        sl = r_high + buf
+        risk = sl - entry
+        if risk <= 0 or risk > entry * 0.05:
+            return None
+        tp1 = r_high - rng * 0.4
+        tp2 = r_high - rng * 0.7
+        tp3 = r_low + buf * 0.5
+        if not (sl > entry > tp1 > tp2 > tp3):
+            return None
+
+    return {
+        "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        "risk": risk,
+        "rr": "1:1.5/1:2.5/1:4.0",
+        "trail_mode": "BREAKEVEN_AT_TP1",
+        "breakeven_at_tp1": True,
+        "sl_source": "range_boundary",
+        "tp_source": "range_opposite",
+        "range_high": r_high,
+        "range_low": r_low,
+    }
 def _calc_bb_reversion_levels(h1, m5, direction, entry):
     up, md, lo = bollinger_bands(h1, 20, 2.0); a1 = atr(h1, 14)
     if up <= 0 or lo <= 0 or a1 <= 0: return None
@@ -1181,7 +1313,7 @@ def run_strategy(name, h1, m15, m5, direction):
     if name == "PULLBACK": return {"valid": False, "reason": "DISABLED"}
     if name == "BREAKOUT": return {"valid": False, "reason": "DISABLED"}
     if name == "REVERSAL": return {"valid": False, "reason": "DISABLED"}
-    if name == "RANGE_TRADING": return {"valid": False, "reason": "DISABLED"}
+    if strategy == "RANGE_TRADING": return _calc_range_levels(h1, m5, direction, entry)
     if name == "BB_REVERSION": return {"valid": False, "reason": "DISABLED"}
     if name == "FAST_TREND": return {"valid": False, "reason": "DISABLED"}
     if name == "SR_BREAKOUT": return {"valid": False, "reason": "DISABLED"}
@@ -1204,7 +1336,7 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
     adx15 = round(adx(m15c), 2)
     h4_adx = adx(h4c)
     vol = volume_spike(m15c, 1.50, 20)
-    strategy_names = ["SINA_STRATEGY", "HAJRA_STRATEGY"]
+    strategy_names = ["SINA_STRATEGY", "HAJRA_STRATEGY", "RANGE_TRADING"]
     logger.info("REGIME_SWITCH | MARKET | SINA+HAJRA ENABLED (ADX=%.1f)", adx1)
     diagnostics = {}
     metrics = {"15m_rsi": rsi15, "adx_1h": adx1, "adx_15m": adx15, "mtf_confirmation": False, "volume_spike": bool(vol), "confirmation": False}
@@ -1245,7 +1377,9 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
         metrics["confirmation"] = bool(entry_trigger_5m(m5c, diag_dir))
     if not strategy_results:
         return no_trade("NO_VALID_STRATEGY", daily_dir, h4_dir, h1_dir, None, diagnostics, metrics, btc=btc_context)
-    priority = {"HAJRA_STRATEGY": 10, "SINA_STRATEGY": 9, "AMD_STRATEGY": 8, "SR_BREAKOUT": 7, "BREAKOUT": 6, "SR_REJECTION": 5, "BB_REVERSION": 5, "FAST_TREND": 4, "RANGE_TRADING": 3, "REVERSAL": 2}
+    priority = {"HAJRA_STRATEGY": 10, "SINA_STRATEGY": 9, "RANGE_TRADING": 9,
+            "AMD_STRATEGY": 8, "SR_BREAKOUT": 7, "BREAKOUT": 6, "SR_REJECTION": 5,
+            "BB_REVERSION": 5, "FAST_TREND": 4, "REVERSAL": 2}
     high_candidates = []; rejection_reasons = []
     for sn, direction, candidate in strategy_results:
         score = int(candidate.get("score", 0))
@@ -1262,11 +1396,15 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
             high = score >= 9 and cm["confirmation"]
         elif sn == "HAJRA_STRATEGY":
             high = score >= 9 and cm["confirmation"]
+        elif sn == "RANGE_TRADING":
+            high = score >= 8 and cm["confirmation"]
+        else:
+            high = False
         else:
             high = False
         if not high:
             failed = []
-            min_score = {"SINA_STRATEGY": 9, "HAJRA_STRATEGY": 9}.get(sn, 999)
+            min_score = {"SINA_STRATEGY": 9, "HAJRA_STRATEGY": 9, "RANGE_TRADING": 8}.get(sn, 999)
             if score < min_score: failed.append(f"SCORE={score}<{min_score}")
             if not cm["confirmation"]: failed.append("NO_5M_CONFIRMATION")
             diagnostics[sn] = "HIGH_FAIL:" + "|".join(failed) if failed else "HIGH_FAIL:UNKNOWN"
