@@ -1142,176 +1142,121 @@ def find_rejection_at_sr(candles, sr_levels, direction):
 # ============================================================
 def detect_sina_strategy(h1, m15, m5, direction):
     """
-    SINA STRATEGY V2 - Professional Pump/Dump Hunter
-    - Receives RAW candles (including live/unclosed last candle)
-    - Uses LIVE price for 24h change calculation
-    - Uses CLOSED candles for technical analysis
+    PUMP HUNTER V3 - Aggressive Live Pump Detection
+    Conditions:
+    - Volume spike >= 3x average (live candle vs last 20 closed)
+    - Price change >= 3% on current candle
+    - RSI in momentum zone (60-80 for long / 20-40 for short)
+    - Bollinger Band breakout confirmed
+    - 1h trend filter to avoid fighting strong trends
+    - Anti-trap wick detection
     """
     # ---- 1. DATA VALIDATION ----
-    if len(h1) < 30 or len(m15) < 25 or len(m5) < 12:
+    if len(m5) < 25 or len(m15) < 20 or len(h1) < 20:
         return {"valid": False, "reason": "INSUFFICIENT_DATA"}
 
-    live_price = candle_values(m5[-1])[3]
+    live_candle = m5[-1]
+    live_price = candle_values(live_candle)[3]
     if live_price <= 0:
         return {"valid": False, "reason": "INVALID_LIVE_PRICE"}
 
-    h1c = h1[:-1]
-    m15c = m15[:-1]
-    m5c = m5[:-1]
+    if len(m5) < 22:
+        return {"valid": False, "reason": "INSUFFICIENT_CLOSED_M5"}
 
-    if len(h1c) < 25 or len(m15c) < 22 or len(m5c) < 10:
-        return {"valid": False, "reason": "INSUFFICIENT_CLOSED"}
+    prev_close = candle_values(m5[-2])[3]
+    if prev_close <= 0:
+        return {"valid": False, "reason": "NO_PREV_CLOSE"}
 
-    # ---- 2. 24H CHANGE (using LIVE price) ----
-    price_24h_ago = candle_values(h1c[-24])[3]
-    if price_24h_ago <= 0:
-        return {"valid": False, "reason": "INVALID_24H_PRICE"}
-
-    change_24h = ((live_price - price_24h_ago) / price_24h_ago) * 100
-
-    # ---- 3. CORE INDICATORS ----
-    rsi_15 = rsi(m15c, 14)
-    atr_1h = atr(h1c, 14)
-    atr_5m = atr(m5c, 14)
-
-    if atr_1h <= 0 or atr_5m <= 0:
-        return {"valid": False, "reason": "NO_ATR"}
-
-    ema20_15 = ema(closes(m15c), 20)
-    ema50_15 = ema(closes(m15c), 50)
-    ema20_5 = ema(closes(m5c), 20)
-
-    if ema20_15 is None or ema50_15 is None:
-        return {"valid": False, "reason": "NO_EMA"}
-
-    # ---- 4. SUSTAINED VOLUME CHECK (critical) ----
-    vols_1h = volumes(h1c)
-    if len(vols_1h) < 20:
-        return {"valid": False, "reason": "NO_VOLUME_DATA"}
-
-    avg_vol_1h = sum(vols_1h[-20:-3]) / 17
-    if avg_vol_1h <= 0:
+    # ---- 2. VOLUME RATIO (live vs 20-candle avg) ----
+    vols = volumes(m5)
+    current_vol = vols[-1]
+    avg_vol = sum(vols[-21:-1]) / 20
+    if avg_vol <= 0:
         return {"valid": False, "reason": "ZERO_AVG_VOLUME"}
+    vol_ratio = current_vol / avg_vol
 
-    last_3_vols = vols_1h[-3:]
-    strong_vol_count = sum(1 for v in last_3_vols if v >= avg_vol_1h * 1.2)
-    volume_sustained = strong_vol_count >= 2
+    # ---- 3. INDICATORS ----
+    rsi_5m = rsi(m5, 14)
+    bb_upper, bb_mid, bb_lower = bollinger_bands(m5, 20, 2.0)
+    if bb_upper <= 0 or bb_lower <= 0:
+        return {"valid": False, "reason": "BB_FAILED"}
 
-    if not volume_sustained:
-        return {"valid": False, "reason": "VOLUME_NOT_SUSTAINED"}
+    change_pct = ((live_price - prev_close) / prev_close) * 100
 
-    # ---- 5. ANTI-TRAP WICK CHECK ----
-    for c in m15c[-3:]:
-        r = candle_range(c)
-        if r <= 0:
-            continue
-        if direction == "LONG" and not bullish(c) and upper_wick(c) / r > 0.6:
-            return {"valid": False, "reason": "BEARISH_REJECTION_WICK"}
-        if direction == "SHORT" and not bearish(c) and lower_wick(c) / r > 0.6:
-            return {"valid": False, "reason": "BULLISH_REJECTION_WICK"}
+    # ---- 4. 1H TREND CONTEXT ----
+    ema20_h1 = ema(closes(h1), 20)
+    ema50_h1 = ema(closes(h1), 50)
 
-    # ---- 6. LATE ENTRY FILTER (2h pump check) ----
-    if len(h1c) >= 3:
-        last_2h_low = min(lows(h1c[-2:]))
-        last_2h_high = max(highs(h1c[-2:]))
-        if direction == "LONG" and last_2h_low > 0:
-            pump_2h = (live_price - last_2h_low) / last_2h_low * 100
-            if pump_2h > 15.0:
-                return {"valid": False, "reason": f"LATE_ENTRY_2H({pump_2h:.1f}%)"}
-        if direction == "SHORT" and last_2h_high > 0:
-            dump_2h = (last_2h_high - live_price) / last_2h_high * 100
-            if dump_2h > 15.0:
-                return {"valid": False, "reason": f"LATE_SHORT_2H({dump_2h:.1f}%)"}
+    # ---- 5. ANTI-TRAP: huge wick check ----
+    rng = candle_range(live_candle)
+    wick_bearish_trap = (rng > 0 and upper_wick(live_candle) / rng > 0.55)
+    wick_bullish_trap = (rng > 0 and lower_wick(live_candle) / rng > 0.55)
 
-    # ==================== LONG LOGIC ====================
+    # ==================== LONG ====================
     if direction == "LONG":
-        # A: Pump range (7% to 20%)
-        if change_24h < 7.0 or change_24h > 20.0:
-            return {"valid": False, "reason": f"PUMP_RANGE({change_24h:.1f}%)"}
+        if vol_ratio < 3.0:
+            return {"valid": False, "reason": f"VOL_LOW({vol_ratio:.1f}x)"}
+        if change_pct < 3.0:
+            return {"valid": False, "reason": f"CHG_LOW({change_pct:.1f}%)"}
+        if rsi_5m < 60 or rsi_5m > 80:
+            return {"valid": False, "reason": f"RSI_OUT({rsi_5m:.1f})"}
+        if live_price < bb_upper:
+            return {"valid": False, "reason": "NO_BB_BREAKOUT"}
+        if live_price < bb_mid:
+            return {"valid": False, "reason": "BELOW_BB_MID"}
+        if wick_bearish_trap:
+            return {"valid": False, "reason": "BEARISH_WICK_TRAP"}
 
-        # B: RSI sweet spot
-        if rsi_15 < 52 or rsi_15 > 76:
-            return {"valid": False, "reason": f"RSI_OUT({rsi_15:.1f})"}
+        # Don't fight strong 1h downtrend with weak pump
+        if ema20_h1 is not None and ema50_h1 is not None:
+            if ema20_h1 < ema50_h1 and change_pct < 5.0:
+                return {"valid": False, "reason": "1H_DOWNTREND_WEAK_PUMP"}
 
-        # C: EMA alignment (uptrend)
-        if not (live_price > ema20_15 > ema50_15):
-            return {"valid": False, "reason": "EMA_NOT_BULLISH"}
-
-        # D: M15 candle structure
-        last_m15 = m15c[-1]
-        if not bullish(last_m15):
-            if not (bullish(m15c[-2]) and body_ratio(last_m15) < 0.35):
-                return {"valid": False, "reason": "M15_NOT_BULLISH"}
-
-        # E: Overextension check (distance from EMA20 M5)
-        if ema20_5 is not None and atr_5m > 0:
-            dist_atr = (live_price - ema20_5) / atr_5m
-            if dist_atr > 2.8:
-                return {"valid": False, "reason": f"OVEREXTENDED({dist_atr:.1f}ATR)"}
-
-        # F: Anti-explosive candle
-        last_m5 = m5c[-1]
-        last_m5_range = candle_range(last_m5)
-        if last_m5_range > atr_5m * 2.5 and body_ratio(last_m5) > 0.85:
-            return {"valid": False, "reason": "ENTERING_AT_TOP_OF_SPIKE"}
-
-        # G: 5M entry trigger
-        if not entry_trigger_5m(m5c, "LONG"):
-            return {"valid": False, "reason": "NO_5M_TRIGGER"}
-
-        # Score (base 10, bonuses up to 13)
+        # Scoring (10 base + bonuses up to 13)
         score = 10
-        if 60 <= rsi_15 <= 72: score += 1
-        if 10 <= change_24h <= 17: score += 1
-        if body_ratio(m15c[-1]) > 0.5: score += 1
+        if vol_ratio >= 5.0: score += 1
+        if 65 <= rsi_5m <= 75: score += 1
+        if change_pct >= 5.0: score += 1
 
         return {
             "valid": True, "reason": "VALID",
             "score": min(score, 13), "mtf": True,
-            "change_24h": round(change_24h, 2),
+            "change_24h": round(change_pct, 2),
+            "vol_ratio": round(vol_ratio, 2),
         }
 
-    # ==================== SHORT LOGIC ====================
+    # ==================== SHORT ====================
     elif direction == "SHORT":
-        # Scenario A: Pump exhaustion
-        pump_exhaustion = (
-            change_24h >= 25.0
-            and rsi_15 >= 72
-            and (not bullish(m15c[-1]) or upper_wick(m15c[-1]) > body(m15c[-1]))
-        )
+        if vol_ratio < 3.0:
+            return {"valid": False, "reason": f"VOL_LOW({vol_ratio:.1f}x)"}
+        if change_pct > -3.0:
+            return {"valid": False, "reason": f"CHG_NOT_NEG({change_pct:.1f}%)"}
+        if rsi_5m > 40 or rsi_5m < 20:
+            return {"valid": False, "reason": f"RSI_OUT({rsi_5m:.1f})"}
+        if live_price > bb_lower:
+            return {"valid": False, "reason": "NO_BB_BREAKDOWN"}
+        if live_price > bb_mid:
+            return {"valid": False, "reason": "ABOVE_BB_MID"}
+        if wick_bullish_trap:
+            return {"valid": False, "reason": "BULLISH_WICK_TRAP"}
 
-        # Scenario B: Dump start (breakdown)
-        dump_start = (
-            change_24h <= -7.0
-            and rsi_15 <= 45
-            and live_price < ema20_15 < ema50_15
-        )
-
-        if not (pump_exhaustion or dump_start):
-            return {"valid": False, "reason": f"NO_SHORT_SETUP({change_24h:.1f}%)"}
-
-        # Don't short if already dumped too far
-        if ema20_5 is not None and atr_5m > 0:
-            dist_atr = (ema20_5 - live_price) / atr_5m
-            if dist_atr > 2.8:
-                return {"valid": False, "reason": f"OVEREXTENDED_DOWN({dist_atr:.1f}ATR)"}
-
-        # 5M entry trigger
-        if not entry_trigger_5m(m5c, "SHORT"):
-            return {"valid": False, "reason": "NO_5M_TRIGGER"}
+        if ema20_h1 is not None and ema50_h1 is not None:
+            if ema20_h1 > ema50_h1 and change_pct > -5.0:
+                return {"valid": False, "reason": "1H_UPTREND_WEAK_DUMP"}
 
         score = 10
-        if volume_sustained: score += 1
-        if pump_exhaustion and rsi_15 >= 78: score += 1
+        if vol_ratio >= 5.0: score += 1
+        if 25 <= rsi_5m <= 35: score += 1
+        if change_pct <= -5.0: score += 1
 
         return {
             "valid": True, "reason": "VALID",
-            "score": min(score, 12), "mtf": True,
-            "change_24h": round(change_24h, 2),
+            "score": min(score, 13), "mtf": True,
+            "change_24h": round(change_pct, 2),
+            "vol_ratio": round(vol_ratio, 2),
         }
 
     return {"valid": False, "reason": "INVALID_DIRECTION"}
-
 def detect_trend_following(h1, m15, m5, direction):
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
     structure = market_structure(h1)
