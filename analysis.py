@@ -1140,6 +1140,120 @@ def find_rejection_at_sr(candles, sr_levels, direction):
 # ============================================================
 # STRATEGIES
 # ============================================================
+def detect_hajra_strategy(h1, m15, m5, direction):
+    """
+    HAJRA STRATEGY - Liquidity Sweep Reversal (Stop Hunt)
+    Detects when price sweeps support/resistance with a wick,
+    then closes back - trapping retail traders.
+    """
+    direction = str(direction).upper()
+    if direction not in ("LONG", "SHORT"):
+        return {"valid": False, "reason": "INVALID_DIRECTION"}
+
+    if len(m5) < 30 or len(m15) < 25 or len(h1) < 25:
+        return {"valid": False, "reason": "INSUFFICIENT_DATA"}
+
+    # استفاده از کندل بسته‌شده برای SR و ATR
+    m5c = m5[:-1]
+    m15c = m15[:-1]
+
+    if len(m5c) < 25 or len(m15c) < 22:
+        return {"valid": False, "reason": "INSUFFICIENT_CLOSED"}
+
+    # 1. پیدا کردن SR levels واقعی
+    sr_levels = get_sr_levels(m15c, lookback=100, num_levels=6)
+    if not sr_levels:
+        return {"valid": False, "reason": "NO_SR_LEVELS"}
+
+    # 2. محاسبه ATR درست
+    atr_val = atr(m5c, 14)
+    if atr_val <= 0:
+        return {"valid": False, "reason": "NO_ATR"}
+
+    # 3. کندل زنده (ممکنه ناقص باشه)
+    live_candle = m5[-1]
+    lo, hi, ll, lc_close, lv = candle_values(live_candle)
+    rng = hi - ll
+    if rng <= 0:
+        return {"valid": False, "reason": "ZERO_RANGE"}
+
+    if direction == "LONG":
+        # فقط ساپورت‌های قوی
+        support_candidates = [l for l in sr_levels if l["type"] in ("SUPPORT", "MIXED") and l["strength"] >= 2]
+        if not support_candidates:
+            return {"valid": False, "reason": "NO_STRONG_SUPPORT"}
+        support = support_candidates[0]["price"]
+
+        # Sweep check
+        if not (ll < support and lc_close > support):
+            return {"valid": False, "reason": "NO_SWEEP_LONG"}
+
+        # Wick باید > 50% کندل باشه
+        lower_wick_pct = (min(lo, lc_close) - ll) / rng
+        if lower_wick_pct < 0.5:
+            return {"valid": False, "reason": f"WEAK_LOWER_WICK({lower_wick_pct:.2f})"}
+
+        # Wick باید > 0.3 ATR باشه
+        if (min(lo, lc_close) - ll) < atr_val * 0.3:
+            return {"valid": False, "reason": "WICK_TOO_SMALL"}
+
+        # Close باید نیمه بالای کندل باشه
+        if lc_close < (hi + ll) / 2:
+            return {"valid": False, "reason": "CLOSE_NOT_UPPER_HALF"}
+
+    else:  # SHORT
+        resistance_candidates = [l for l in sr_levels if l["type"] in ("RESISTANCE", "MIXED") and l["strength"] >= 2]
+        if not resistance_candidates:
+            return {"valid": False, "reason": "NO_STRONG_RESISTANCE"}
+        resistance = resistance_candidates[0]["price"]
+
+        if not (hi > resistance and lc_close < resistance):
+            return {"valid": False, "reason": "NO_SWEEP_SHORT"}
+
+        upper_wick_pct = (hi - max(lo, lc_close)) / rng
+        if upper_wick_pct < 0.5:
+            return {"valid": False, "reason": f"WEAK_UPPER_WICK({upper_wick_pct:.2f})"}
+
+        if (hi - max(lo, lc_close)) < atr_val * 0.3:
+            return {"valid": False, "reason": "WICK_TOO_SMALL"}
+
+        if lc_close > (hi + ll) / 2:
+            return {"valid": False, "reason": "CLOSE_NOT_LOWER_HALF"}
+
+    # 4. حجم تاییدیه
+    vols = volumes(m5c)
+    if len(vols) < 20:
+        return {"valid": False, "reason": "INSUFFICIENT_VOLUME"}
+    avg_vol = sum(vols[-20:]) / 20
+    if avg_vol <= 0:
+        return {"valid": False, "reason": "ZERO_AVG_VOLUME"}
+    vol_ratio = lv / avg_vol
+    if vol_ratio < 1.5:
+        return {"valid": False, "reason": f"LOW_VOLUME({vol_ratio:.1f}x)"}
+
+    # 5. RSI (روی کندل بسته‌شده)
+    rsi_val = rsi(m5c, 14)
+    if direction == "LONG" and rsi_val > 45:
+        return {"valid": False, "reason": f"RSI_NOT_OVERSOLD({rsi_val:.1f})"}
+    if direction == "SHORT" and rsi_val < 55:
+        return {"valid": False, "reason": f"RSI_NOT_OVERBOUGHT({rsi_val:.1f})"}
+
+    # 6. Score
+    score = 8
+    strength = (support_candidates[0]["strength"] if direction == "LONG" else resistance_candidates[0]["strength"])
+    if strength >= 3: score += 1
+    if vol_ratio >= 2.5: score += 1
+    if direction == "LONG" and rsi_val < 30: score += 1
+    if direction == "SHORT" and rsi_val > 70: score += 1
+
+    return {
+        "valid": True,
+        "reason": f"VALID_HAJRA_{direction}",
+        "score": min(score, 12),
+        "mtf": True,
+        "vol_ratio": round(vol_ratio, 2),
+        "rsi": round(rsi_val, 1),
+    }
 def detect_sina_strategy(h1, m15, m5, direction):
     """
     PUMP HUNTER V3 - Aggressive Live Pump Detection
@@ -1598,8 +1712,7 @@ def detect_amd(h1, m15, m5, direction):
 # ============================================================
 
 def context_allows(strategy, daily, h4, direction, h4_adx):
-    if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY"):
-        return True
+    if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY", "HAJRA_STRATEGY"):
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
     daily_opp = daily in ("BULLISH", "BEARISH") and daily != expected
     h4_opp = h4 in ("BULLISH", "BEARISH") and h4 != expected
@@ -1637,7 +1750,7 @@ def btc_filter(direction, btc_context, strategy=""):
         return "ALLOW"
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
 
-    if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY"):
+    if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY", "HAJRA_STRATEGY"):
         btc_m15 = btc_context.get("m15") or "RANGE"
         if btc_m15 in ("BULLISH", "BEARISH") and btc_m15 != expected:
             return "BLOCK"
@@ -1689,6 +1802,8 @@ def calculate_trade_levels(h1, m5, direction, strategy="DEFAULT"):
         return _calc_bb_reversion_levels(h1, m5, direction, entry)
     if strategy == "FAST_TREND":
         return _calc_fast_trend_levels(h1, m5, direction, entry)
+    if strategy == "HAJRA_STRATEGY":
+    return _calc_hajra_levels(h1, m5, direction, entry)   
     if strategy == "AMD_STRATEGY":
         return _calc_amd_levels(h1, m5, direction, entry)
     if strategy == "SINA_STRATEGY":
@@ -1696,6 +1811,63 @@ def calculate_trade_levels(h1, m5, direction, strategy="DEFAULT"):
     return _calc_trend_levels(h1, m5, direction, entry)
 
 
+ def _calc_hajra_levels(h1, m5, direction, entry):
+    """SL/TP برای استراتژی هجرا (Liquidity Sweep)"""
+    atr_5m = atr(m5[:-1], 14) if len(m5) >= 15 else 0.0
+    atr_1h = atr(h1, 14)
+
+    if atr_5m <= 0 or atr_1h <= 0:
+        return None
+
+    live = m5[-1]
+    _, hi, ll, _, _ = candle_values(live)
+
+    if direction == "LONG":
+        # SL: زیر wick پایینی + 0.3 ATR بافر
+        sl = ll - atr_5m * 0.3
+        risk = entry - sl
+        if risk <= 0 or risk > entry * 0.05:
+            return None
+
+        # TP ها بر اساس SR
+        sr_levels = get_sr_levels(m5[:-1], lookback=100, num_levels=6)
+        tp1_candidates = [l for l in sr_levels if l["type"] in ("RESISTANCE", "MIXED") and l["price"] > entry + risk * 1.0]
+        if tp1_candidates:
+            tp1 = min(tp1_candidates, key=lambda x: x["price"])["price"]
+        else:
+            tp1 = entry + risk * 1.5
+        tp2 = entry + risk * 2.5
+        tp3 = entry + risk * 4.0
+
+        if not (sl < entry < tp1 < tp2 < tp3):
+            return None
+    else:
+        sl = hi + atr_5m * 0.3
+        risk = sl - entry
+        if risk <= 0 or risk > entry * 0.05:
+            return None
+
+        sr_levels = get_sr_levels(m5[:-1], lookback=100, num_levels=6)
+        tp1_candidates = [l for l in sr_levels if l["type"] in ("SUPPORT", "MIXED") and l["price"] < entry - risk * 1.0]
+        if tp1_candidates:
+            tp1 = max(tp1_candidates, key=lambda x: x["price"])["price"]
+        else:
+            tp1 = entry - risk * 1.5
+        tp2 = entry - risk * 2.5
+        tp3 = entry - risk * 4.0
+
+        if not (sl > entry > tp1 > tp2 > tp3):
+            return None
+
+    return {
+        "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        "risk": risk,
+        "rr": "1:1.5/1:2.5/1:4.0",
+        "trail_mode": "BREAKEVEN_AT_TP1",
+        "breakeven_at_tp1": True,
+        "sl_source": "hajra_wick",
+        "tp_source": "sr_levels",
+        }   
 def _calc_sina_levels(h1, m5, direction, entry):
     """Professional SL/TP with structure + ATR based levels"""
     atr_1h = atr(h1, 14)
@@ -2063,7 +2235,8 @@ def run_strategy(name, h1, m15, m5, direction):
     if name == "SR_REJECTION": return detect_sr_rejection(h1, m15, m5, direction)
     if name == "AMD_STRATEGY": return detect_amd(h1, m15, m5, direction)
     if name == "SINA_STRATEGY": return detect_sina_strategy(h1, m15, m5, direction)
-    return {"valid": False, "reason": "UNKNOWN_STRATEGY"}
+    if name == "HAJRA_STRATEGY": return detect_hajra_strategy(h1, m15, m5, direction)
+   return {"valid": False, "reason": "UNKNOWN_STRATEGY"}
 
 
 # ============================================================
@@ -2093,7 +2266,7 @@ def generate_signal(daily, h4, h1, m15, m5,
     vol = volume_spike(m15c, 1.50, 20)
 
     # فقط استراتژی سینا فعال است
-    strategy_names = ["SINA_STRATEGY"]
+    strategy_names = ["SINA_STRATEGY", "HAJRA_STRATEGY"]
     logger.info("REGIME_SWITCH | MARKET | ONLY SINA_STRATEGY ENABLED (ADX=%.1f)", adx1)
 
     diagnostics = {}
@@ -2150,9 +2323,9 @@ def generate_signal(daily, h4, h1, m15, m5,
         return no_trade("NO_VALID_STRATEGY", daily_dir, h4_dir, h1_dir,
                         None, diagnostics, metrics, btc=btc_context)
 
-    priority = {"SINA_STRATEGY": 9, "AMD_STRATEGY": 8,
-                "SR_BREAKOUT": 7, "BREAKOUT": 6, "SR_REJECTION": 5,
-                "BB_REVERSION": 5, "FAST_TREND": 4, "RANGE_TRADING": 3, "REVERSAL": 2}
+    priority = {"HAJRA_STRATEGY": 10, "SINA_STRATEGY": 9, "AMD_STRATEGY": 8,
+            "SR_BREAKOUT": 7, "BREAKOUT": 6, "SR_REJECTION": 5,
+            "BB_REVERSION": 5, "FAST_TREND": 4, "RANGE_TRADING": 3, "REVERSAL": 2}
     high_candidates = []
     rejection_reasons = []
 
@@ -2204,7 +2377,7 @@ def generate_signal(daily, h4, h1, m15, m5,
             min_score = {"BREAKOUT": 9, "REVERSAL": 9, "RANGE_TRADING": 8,
                          "BB_REVERSION": 8, "FAST_TREND": 10,
                          "SR_BREAKOUT": 9, "SR_REJECTION": 9, "AMD_STRATEGY": 9,
-                         "SINA_STRATEGY": 9}.get(sn, 999)
+                         ""SINA_STRATEGY": 9, "HAJRA_STRATEGY": 9}.get(sn, 999)
             if score < min_score: failed.append(f"SCORE={score}<{min_score}")
             if not cm["confirmation"]: failed.append("NO_5M_CONFIRMATION")
             if sn == "BREAKOUT":
