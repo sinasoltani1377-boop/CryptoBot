@@ -1722,14 +1722,14 @@ def _calc_sina_levels(h1, m5, direction, entry):
             except Exception:
                 continue
 
-        atr_sl_dist = max(atr_1h * 2.0, atr_5m * 5.0)
+        atr_sl_dist = max(atr_1h * 1.5, atr_5m * 3.0)
         if swing_sl:
             swing_sl_dist = (entry - swing_sl) * 1.15
             sl_dist = max(atr_sl_dist, swing_sl_dist)
         else:
             sl_dist = atr_sl_dist
 
-        max_sl = entry * 0.06
+        max_sl = entry * 0.03  # ۳٪ برای ورود در قله پامپ امن‌تر است
         sl_dist = min(sl_dist, max_sl)
 
         sl = entry - sl_dist
