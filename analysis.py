@@ -1713,7 +1713,7 @@ def detect_amd(h1, m15, m5, direction):
 
 def context_allows(strategy, daily, h4, direction, h4_adx):
     if strategy in ("FAST_TREND", "AMD_STRATEGY", "SINA_STRATEGY", "HAJRA_STRATEGY"):
-    return True
+        return True
 expected = "BULLISH" if direction == "LONG" else "BEARISH"
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
     daily_opp = daily in ("BULLISH", "BEARISH") and daily != expected
