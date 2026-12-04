@@ -618,7 +618,9 @@ def _calc_scalp_levels(h1, m5, direction, entry):
     """ATR/swing-based levels sized for a 5m scalp setup."""
     if len(m5) < 20:
         return None
-    m5c = m5[:-1] if len(m5) > 20 else m5
+    # calculate_trade_levels receives m5c (already closed candles) from generate_signal.
+    # Do not drop its last candle a second time: it is the actual breakout candle.
+    m5c = m5
     a5 = atr(m5c, 14)
     if a5 <= 0:
         return None
@@ -728,23 +730,36 @@ def _calc_range_levels(h1, m5, direction, entry):
             return None
     return {"entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3, "risk": risk, "rr": "1:1.5/1:2.5/1:4.0", "trail_mode": "BREAKEVEN_AT_TP1", "breakeven_at_tp1": True, "sl_source": "range_boundary", "tp_source": "range_opposite", "range_high": r_high, "range_low": r_low}
 
-def target_reachable(levels, h1, direction):
+def target_reachable(levels, h1, direction, m15=None, m5=None):
+    """Reject TP1 paths obstructed by confirmed swing levels on 1h/15m/5m."""
     entry = safe_float(levels.get("entry")); tp1 = safe_float(levels.get("tp1"))
     if entry <= 0 or tp1 <= 0 or direction not in ("LONG", "SHORT"):
         return False
-    rec = h1[-25:] if len(h1) > 25 else h1
-    if len(rec) < 6:
-        return True
-    hs, ls = highs(rec), lows(rec)
-    piv = []; s = 2; end = len(rec) - s
-    for i in range(s, end):
-        if all(hs[i] > hs[i-j] for j in range(1, s+1)) and all(hs[i] >= hs[i+j] for j in range(1, s+1)):
-            piv.append(("HIGH", hs[i]))
-        if all(ls[i] < ls[i-j] for j in range(1, s+1)) and all(ls[i] <= ls[i+j] for j in range(1, s+1)):
-            piv.append(("LOW", ls[i]))
+
+    def pivots(candles, limit):
+        rec = candles[-limit:] if len(candles) > limit else candles
+        if len(rec) < 6:
+            return []
+        hs, ls = highs(rec), lows(rec)
+        found = []
+        strength = 2
+        for i in range(strength, len(rec) - strength):
+            if all(hs[i] > hs[i-j] for j in range(1, strength+1)) and all(hs[i] >= hs[i+j] for j in range(1, strength+1)):
+                found.append(("HIGH", hs[i]))
+            if all(ls[i] < ls[i-j] for j in range(1, strength+1)) and all(ls[i] <= ls[i+j] for j in range(1, strength+1)):
+                found.append(("LOW", ls[i]))
+        return found
+
+    # Include nearby lower-timeframe structure, not only hourly pivots.
+    all_pivots = pivots(h1, 25)
+    if m15:
+        all_pivots += pivots(m15, 40)
+    if m5:
+        all_pivots += pivots(m5, 48)
+
     if direction == "LONG":
-        return not [p for k, p in piv if k == "HIGH" and entry < p < tp1]
-    return not [p for k, p in piv if k == "LOW" and tp1 < p < entry]
+        return not any(kind == "HIGH" and entry < price < tp1 for kind, price in all_pivots)
+    return not any(kind == "LOW" and tp1 < price < entry for kind, price in all_pivots)
 
 # ==================== HELPERS ====================
 def no_trade(reason, daily="RANGE", h4="RANGE", h1="RANGE", direction=None, diagnostics=None, metrics=None, btc=None):
@@ -891,7 +906,7 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
             diagnostics[sn] = "HIGH_FAIL:INVALID_TRADE_LEVELS"
             rejection_reasons.append("INVALID_TRADE_LEVELS")
             continue
-        if not target_reachable(levels, h1c, direction):
+        if not target_reachable(levels, h1c, direction, m15c, m5c):
             diagnostics[sn] = "HIGH_FAIL:TP1_BLOCKED"
             rejection_reasons.append("TP1_BLOCKED")
             continue
