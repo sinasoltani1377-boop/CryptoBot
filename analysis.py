@@ -501,6 +501,85 @@ def detect_range_trading(h1, m15, m5, direction):
         if 3.0 <= width_pct <= 8.0: score += 1
         return {"valid": True, "reason": "VALID_RANGE_SHORT", "score": min(score, 11), "mtf": True, "range_high": r_high, "range_low": r_low, "rsi": round(rsi_val, 1), "width_pct": round(width_pct, 2)}
 
+# ==================== SCALP MTF (5M ENTRY / 15M TREND / 1H STRUCTURE) ====================
+def detect_scalp_mtf(h1, m15, m5, direction):
+    """Closed-candle 5m breakout aligned with 15m EMA trend and 1h structure."""
+    direction = str(direction).upper()
+    if direction not in ("LONG", "SHORT"):
+        return {"valid": False, "reason": "INVALID_DIRECTION"}
+
+    h1c, m15c, m5c = closed(h1), closed(m15), closed(m5)
+    if len(h1c) < 55 or len(m15c) < 55 or len(m5c) < 35:
+        return {"valid": False, "reason": "INSUFFICIENT_CLOSED_DATA"}
+
+    # 1H market structure must agree with the intended trade direction.
+    h1_trend = market_structure(h1c, 40)
+    expected = "BULLISH" if direction == "LONG" else "BEARISH"
+    if h1_trend != expected:
+        return {"valid": False, "reason": f"1H_STRUCTURE_{h1_trend}"}
+
+    # 15M trend filter: EMA20/EMA50 alignment and price location.
+    c15 = closes(m15c)
+    e20_15, e50_15 = ema(c15, 20), ema(c15, 50)
+    if e20_15 is None or e50_15 is None:
+        return {"valid": False, "reason": "15M_EMA_UNAVAILABLE"}
+    if direction == "LONG" and not (e20_15 > e50_15 and c15[-1] > e20_15):
+        return {"valid": False, "reason": "15M_TREND_NOT_BULLISH"}
+    if direction == "SHORT" and not (e20_15 < e50_15 and c15[-1] < e20_15):
+        return {"valid": False, "reason": "15M_TREND_NOT_BEARISH"}
+
+    # 5M trigger: completed candle closes beyond the prior five-candle range.
+    last = m5c[-1]
+    recent = m5c[-6:-1]
+    if len(recent) < 5:
+        return {"valid": False, "reason": "INSUFFICIENT_5M_TRIGGER"}
+    _, hi, lo, cl, _ = candle_values(last)
+    rng = hi - lo
+    if rng <= 0 or body_ratio(last) < 0.45:
+        return {"valid": False, "reason": "WEAK_5M_BREAKOUT_CANDLE"}
+    if direction == "LONG":
+        if not bullish(last) or cl <= max(highs(recent)):
+            return {"valid": False, "reason": "NO_5M_BULLISH_BREAKOUT"}
+        if (hi - cl) / rng > 0.25:
+            return {"valid": False, "reason": "LONG_CLOSE_TOO_FAR_FROM_HIGH"}
+    else:
+        if not bearish(last) or cl >= min(lows(recent)):
+            return {"valid": False, "reason": "NO_5M_BEARISH_BREAKDOWN"}
+        if (cl - lo) / rng > 0.25:
+            return {"valid": False, "reason": "SHORT_CLOSE_TOO_FAR_FROM_LOW"}
+
+    r5 = rsi(m5c, 14)
+    if direction == "LONG" and not (52 <= r5 <= 74):
+        return {"valid": False, "reason": f"5M_RSI_OUT({r5:.1f})"}
+    if direction == "SHORT" and not (26 <= r5 <= 48):
+        return {"valid": False, "reason": f"5M_RSI_OUT({r5:.1f})"}
+
+    vs = volumes(m5c)
+    avg_vol = sum(vs[-21:-1]) / 20 if len(vs) >= 21 else 0.0
+    vol_ratio = vs[-1] / avg_vol if avg_vol > 0 else 0.0
+    if vol_ratio < 1.20:
+        return {"valid": False, "reason": f"5M_VOLUME_LOW({vol_ratio:.2f}x)"}
+
+    adx1 = adx(h1c, 14)
+    if adx1 < 12:
+        return {"valid": False, "reason": f"1H_ADX_TOO_LOW({adx1:.1f})"}
+
+    score = 8
+    if vol_ratio >= 1.50:
+        score += 1
+    if (direction == "LONG" and 56 <= r5 <= 68) or (direction == "SHORT" and 32 <= r5 <= 44):
+        score += 1
+    if adx1 >= 18:
+        score += 1
+    if adx1 >= 25:
+        score += 1
+    return {
+        "valid": True, "reason": "VALID_SCALP_MTF", "score": min(score, 12),
+        "mtf": True, "h1_structure": h1_trend,
+        "rsi_5m": round(r5, 1), "adx_1h": round(adx1, 1),
+        "vol_ratio": round(vol_ratio, 2)
+    }
+
 # ==================== HTF CONTEXT ====================
 def context_allows(strategy, daily, h4, direction, h4_adx):
     if strategy in ("SINA_STRATEGY", "HAJRA_STRATEGY", "RANGE_TRADING"):
@@ -511,7 +590,7 @@ def btc_filter(direction, btc_context, strategy=""):
     if not btc_context:
         return "ALLOW"
     expected = "BULLISH" if direction == "LONG" else "BEARISH"
-    if strategy in ("SINA_STRATEGY", "HAJRA_STRATEGY", "RANGE_TRADING"):
+    if strategy in ("SINA_STRATEGY", "HAJRA_STRATEGY", "RANGE_TRADING", "SCALP_MTF"):
         btc_m15 = btc_context.get("m15") or "RANGE"
         if btc_m15 in ("BULLISH", "BEARISH") and btc_m15 != expected:
             return "BLOCK"
@@ -531,7 +610,41 @@ def calculate_trade_levels(h1, m5, direction, strategy="DEFAULT"):
         return _calc_sina_levels(h1, m5, direction, entry)
     if strategy == "HAJRA_STRATEGY":
         return _calc_hajra_levels(h1, m5, direction, entry)
+    if strategy == "SCALP_MTF":
+        return _calc_scalp_levels(h1, m5, direction, entry)
     return _calc_sina_levels(h1, m5, direction, entry)
+
+def _calc_scalp_levels(h1, m5, direction, entry):
+    """ATR/swing-based levels sized for a 5m scalp setup."""
+    if len(m5) < 20:
+        return None
+    m5c = m5[:-1] if len(m5) > 20 else m5
+    a5 = atr(m5c, 14)
+    if a5 <= 0:
+        return None
+    recent = m5c[-8:]
+    if direction == "LONG":
+        swing = min(lows(recent))
+        sl = swing - a5 * 0.25
+        risk = entry - sl
+        if risk <= 0 or risk > entry * 0.02:
+            return None
+        tp1, tp2, tp3 = entry + risk, entry + risk * 1.8, entry + risk * 2.5
+        valid = sl < entry < tp1 < tp2 < tp3
+    else:
+        swing = max(highs(recent))
+        sl = swing + a5 * 0.25
+        risk = sl - entry
+        if risk <= 0 or risk > entry * 0.02:
+            return None
+        tp1, tp2, tp3 = entry - risk, entry - risk * 1.8, entry - risk * 2.5
+        valid = sl > entry > tp1 > tp2 > tp3
+    if not valid:
+        return None
+    return {"entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+            "risk": risk, "rr": "1:1.0/1:1.8/1:2.5",
+            "trail_mode": "BREAKEVEN_AT_TP1", "breakeven_at_tp1": True,
+            "sl_source": "scalp_5m_swing_atr", "tp_source": "scalp_r_multiple"}
 
 def _calc_sina_levels(h1, m5, direction, entry):
     a1 = atr(h1, 14); a5 = atr(m5, 14) if len(m5) >= 15 else a1 / 12
@@ -667,6 +780,8 @@ def run_strategy(name, h1, m15, m5, direction):
         return detect_hajra_strategy(h1, m15, m5, direction)
     if name == "RANGE_TRADING":
         return detect_range_trading(h1, m15, m5, direction)
+    if name == "SCALP_MTF":
+        return detect_scalp_mtf(h1, m15, m5, direction)
     return {"valid": False, "reason": "UNKNOWN_STRATEGY"}
 
 # ==================== MAIN ENGINE ====================
@@ -688,8 +803,8 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
     adx15 = round(adx(m15c), 2)
     h4_adx = adx(h4c)
     vol = volume_spike(m15c, 1.50, 20)
-    strategy_names = ["SINA_STRATEGY", "HAJRA_STRATEGY", "RANGE_TRADING"]
-    logger.info("REGIME_SWITCH | MARKET | SINA+HAJRA+RANGE ENABLED (ADX=%.1f)", adx1)
+    strategy_names = ["SINA_STRATEGY", "HAJRA_STRATEGY", "RANGE_TRADING", "SCALP_MTF"]
+    logger.info("REGIME_SWITCH | MARKET | SINA+HAJRA+RANGE+SCALP_MTF ENABLED (ADX=%.1f)", adx1)
     diagnostics = {}
     metrics = {"15m_rsi": rsi15, "adx_1h": adx1, "adx_15m": adx15, "mtf_confirmation": False, "volume_spike": bool(vol), "confirmation": False}
     strategy_results = []
@@ -733,7 +848,7 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
         metrics["confirmation"] = bool(entry_trigger_5m(m5c, diag_dir))
     if not strategy_results:
         return no_trade("NO_VALID_STRATEGY", daily_dir, h4_dir, h1_dir, None, diagnostics, metrics, btc=btc_context)
-    priority = {"HAJRA_STRATEGY": 10, "SINA_STRATEGY": 9, "RANGE_TRADING": 9}
+    priority = {"HAJRA_STRATEGY": 10, "SINA_STRATEGY": 9, "RANGE_TRADING": 9, "SCALP_MTF": 11}
     high_candidates = []
     rejection_reasons = []
     for sn, direction, candidate in strategy_results:
@@ -757,11 +872,13 @@ def generate_signal(daily, h4, h1, m15, m5, btc_context=None):
             high = score >= 9 and cm["confirmation"]
         elif sn == "RANGE_TRADING":
             high = score >= 8 and cm["confirmation"]
+        elif sn == "SCALP_MTF":
+            high = score >= 9 and cm["confirmation"]
         else:
             high = False
         if not high:
             failed = []
-            min_score = {"SINA_STRATEGY": 9, "HAJRA_STRATEGY": 9, "RANGE_TRADING": 8}.get(sn, 999)
+            min_score = {"SINA_STRATEGY": 9, "HAJRA_STRATEGY": 9, "RANGE_TRADING": 8, "SCALP_MTF": 9}.get(sn, 999)
             if score < min_score:
                 failed.append(f"SCORE={score}<{min_score}")
             if not cm["confirmation"]:
