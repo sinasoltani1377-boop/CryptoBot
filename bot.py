@@ -604,8 +604,7 @@ def log_strategy_details(symbol, result):
         for strategy in ("TREND_FOLLOWING", "PULLBACK", "BREAKOUT", 
                  "REVERSAL", "RANGE_TRADING", "BB_REVERSION", "FAST_TREND", 
                  "SR_BREAKOUT", "SR_REJECTION", "SINA_STRATEGY", 
-                 "HAJRA_STRATEGY", "AMD_STRATEGY", "SCALP_MTF"):
-
+                 "HAJRA_STRATEGY", "AMD_STRATEGY"):
             value = diagnostics.get(strategy)
             if value is None:
                 parts.append(f"{strategy}=NO_DATA")
