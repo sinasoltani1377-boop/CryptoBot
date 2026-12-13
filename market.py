@@ -4,21 +4,38 @@ import requests
 BASE_URL = "https://api.toobit.com"
 
 
+import time
+
 def get_candles(symbol, interval, limit=100):
     url = f"{BASE_URL}/quote/v1/klines"
+
+    interval_ms = {
+        "5m": 5 * 60 * 1000,
+        "15m": 15 * 60 * 1000,
+        "1h": 60 * 60 * 1000,
+        "4h": 4 * 60 * 60 * 1000,
+        "1d": 24 * 60 * 60 * 1000
+    }
+
+    if interval not in interval_ms:
+        raise ValueError(f"Unsupported interval: {interval}")
+
+    end_time = int(time.time() * 1000)
+    start_time = end_time - (limit * interval_ms[interval])
 
     response = requests.get(
         url,
         params={
             "symbol": symbol,
             "interval": interval,
-            "limit": limit
+            "limit": limit,
+            "startTime": start_time,
+            "endTime": end_time
         },
-        timeout=10
+        timeout=15
     )
 
     response.raise_for_status()
-
     raw_data = response.json()
 
     candles = []
