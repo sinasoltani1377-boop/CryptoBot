@@ -13,11 +13,10 @@ from news import get_latest_news, news_diagnostics
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-from analysis import generate_signal, get_sr_levels, atr, candle_values
+from analysis import generate_signal
 from btc_context import fetch_btc_context
 from watchlist import get_symbols
 from market import get_futures_symbols
-from ai_engine import ai_brain  # ⭐ موتور هوش مصنوعی
 from tracker import (
     register_signal,
     check_all_trades,
@@ -44,7 +43,7 @@ TRACKER_INTERVAL = 30
 NEWS_BLOCK_MINUTES = 120
 NEWS_FETCH_LIMIT = 50
 
-DEFAULT_LEVERAGE = 10
+DEFAULT_LEVERAGE = 20
 DEFAULT_MARGIN_USDT = 10.0
 
 # ============================================================
@@ -106,46 +105,6 @@ def safe_list(value):
 # ============================================================
 
 SYMBOLS = get_symbols()
-
-# ============================================================
-# DYNAMIC SYMBOL DISCOVERY (For Pump/Dump hunting)
-# ============================================================
-def get_dynamic_symbols():
-    try:
-        response = requests.get(TOOBIT_TICKER_24H_URL, timeout=15)
-        response.raise_for_status()
-        data = response.json()
-        
-        if not isinstance(data, list):
-            logger.warning("DYNAMIC_SCANNER | API did not return a list")
-            return []
-
-        dynamic_symbols = set()
-        for item in data:
-            symbol = item.get('s') or item.get('si') or ''
-            
-            # فیلد pcp همان درصد تغییر است اما به صورت اعشار (0.07 = 7 درصد)
-            change_dec = safe_number(item.get('pcp', 0))
-            change_pct = change_dec * 100 if change_dec is not None else 0
-            
-            # فیلد qv همان حجم به دلار (USDT) است
-            volume = safe_number(item.get('qv', 0))
-            
-            # شرط: تغییر بالای ۷ درصد و حجم بالای ۱ میلیون دلار
-            if abs(change_pct) >= 7.0 and volume > 1000000:
-                if symbol.endswith('USDT') and not symbol.endswith('-SWAP-USDT'):
-                    sym = symbol.replace('USDT', '-SWAP-USDT')
-                elif symbol.endswith('-SWAP-USDT'):
-                    sym = symbol
-                else:
-                    continue
-                dynamic_symbols.add(sym)
-        
-        logger.info("DYNAMIC_SCANNER | Found %d pumping/dumping symbols", len(dynamic_symbols))
-        return list(dynamic_symbols)
-    except Exception as e:
-        logger.error(f"DYNAMIC_SCANNER_ERROR | {e}")
-        return []
 
 INTERVALS = {
     "1d": "1d",
@@ -497,7 +456,7 @@ def already_tracking(symbol, direction):
     try:
         open_trades = get_open_trades()
         
-        if len(open_trades) >= 8:
+        if len(open_trades) >= 40:
             logger.warning(
                 "MAX_OPEN_TRADES_REACHED | %s | Existing=%d",
                 symbol, len(open_trades),
@@ -508,7 +467,7 @@ def already_tracking(symbol, direction):
             1 for t in open_trades
             if str(t.get("direction", "")).upper() == direction
         )
-        if same_dir_count >= 4:
+        if same_dir_count >= 2:
             logger.warning(
                 "MAX_SAME_DIRECTION | %s | %s count=%d",
                 symbol, direction, same_dir_count,
@@ -602,9 +561,7 @@ def log_strategy_details(symbol, result):
     if isinstance(diagnostics, dict):
         parts = []
         for strategy in ("TREND_FOLLOWING", "PULLBACK", "BREAKOUT", 
-                 "REVERSAL", "RANGE_TRADING", "BB_REVERSION", "FAST_TREND", 
-                 "SR_BREAKOUT", "SR_REJECTION", "SINA_STRATEGY", 
-                 "HAJRA_STRATEGY", "AMD_STRATEGY"):
+                         "REVERSAL", "RANGE_TRADING", "BB_REVERSION", "FAST_TREND"):
             value = diagnostics.get(strategy)
             if value is None:
                 parts.append(f"{strategy}=NO_DATA")
@@ -660,7 +617,6 @@ def signal_text(symbol, result):
     strategy_text = ", ".join(str(item) for item in strategies) if strategies else "NONE"
     roi = result.get("leverage_roi") or {}
     news_note = result.get("_news_note", "بررسی نشده")
-    ai_conf = result.get("_ai_confidence", "N/A")
 
     btc_dir = result.get("btc_dir", "UNKNOWN")
     btc_relation = result.get("btc_relation", "NEUTRAL")
@@ -680,8 +636,7 @@ def signal_text(symbol, result):
         f"{emoji} <b>{safe_text(symbol)}</b>\n\n"
         f"🎯 Signal: <b>{safe_text(direction)}</b>\n"
         f"⭐ Quality: <b>{safe_text(result.get('quality'))}</b>\n"
-        f"📊 Score: <b>{safe_text(result.get('score'))}</b>\n"
-        f"🤖 AI Confidence: <b>{safe_text(ai_conf)}</b>\n\n"
+        f"📊 Score: <b>{safe_text(result.get('score'))}</b>\n\n"
         f"📅 Daily: {safe_text(result.get('daily'))}\n"
         f"⏱ 4H: {safe_text(result.get('4h'))}\n"
         f"🕐 1H: {safe_text(result.get('1h'))}\n"
@@ -735,7 +690,7 @@ def analyze_symbol_raw(symbol, btc_context):
     return result
 
 # ============================================================
-# COMMON SIGNAL PREPARATION (With BTC Context & AI)
+# COMMON SIGNAL PREPARATION (With BTC Context)
 # ============================================================
 
 async def prepare_signal(symbol, btc_context):
@@ -748,23 +703,11 @@ async def prepare_signal(symbol, btc_context):
     if not is_valid_high_signal(result):
         return result, False, "Not a valid HIGH signal"
 
-    # ⭐ AI FILTER START
-    features = ai_brain.extract_features(result, btc_context)
-    ai_confidence = ai_brain.predict_confidence(features)
-    
-    logger.info("AI_EVALUATION | %s | Strategy=%s | AI Confidence: %.1f%%", symbol, result.get("strategy"), ai_confidence)
-    
-    if ai_confidence < 75.0:
-        logger.warning("AI_REJECTED | %s | Confidence %.1f%% < 75%%", symbol, ai_confidence)
-        return result, True, f"🤖 هوش مصنوعی این سیگنال را رد کرد (اطمینان: {ai_confidence:.1f}%)"
-    # ⭐ AI FILTER END
-
     blocked, news_note = await check_critical_news(symbol, result.get("direction"))
     if blocked:
         return result, True, news_note
 
     result["_news_note"] = news_note
-    result["_ai_confidence"] = f"{ai_confidence:.1f}%"
     result = await asyncio.to_thread(add_signal_context, result)
 
     return result, False, news_note
@@ -782,13 +725,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else "⏱ تایم‌اوت بستن خودکار: غیرفعال"
     )
     await update.effective_message.reply_text(
-        f"🤖 CryptoBot فعال است (نسخه AI + اسکنر داینامیک).\n"
-        f"📊 تعداد ارزهای پایه: {len(SYMBOLS)}\n"
-        f"🚀 اسکنر پامپ/دامپ: فعال (هر بار اسکن بازار بررسی می‌شود)\n"
+        f"🤖 CryptoBot فعال است.\n"
+        f"📊 تعداد ارزهای در حال اسکن: {len(SYMBOLS)}\n"
         f"{timeout_status}\n\n"
         "دستورات:\n"
         "/price - قیمت BTC و SOL\n"
-        "/signal - اسکن کل بازار و بررسی سیگنال‌ها\n"
+        "/signal - بررسی سیگنال‌های HIGH\n"
         "/register - دریافت سیگنال خودکار\n"
         "/stats - آمار تریدها\n"
         "/open - لیست معاملات باز\n"
@@ -820,26 +762,16 @@ async def price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(message, parse_mode="HTML")
 
 # ============================================================
-# /SIGNAL (UPDATED WITH DYNAMIC SCANNER)
+# /SIGNAL
 # ============================================================
 
 async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "🔎 در حال شناسایی ارزهای پامپی از کل بازار...\n"
-        "سپس بررسی Daily → 4H → 1H → 15M → 5M\n\n"
+        f"🔎 در حال بررسی {len(SYMBOLS)} ارز...\n"
+        "Daily → 4H → 1H → 15M → 5M\n\n"
+        "فقط سیگنال‌های HIGH با امتیاز بالا.\n"
+        "خبرهای بحرانی و روند بیت‌کوین بررسی می‌شوند.\n"
         "این کار ممکن است چند دقیقه طول بکشد."
-    )
-
-    # ۱. دریافت ارزهای پامپی از API
-    dynamic_syms = await asyncio.to_thread(get_dynamic_symbols)
-    
-    # ۲. ترکیب لیست ثابت قبلی با لیست جدید و حذف تکراری‌ها
-    scan_list = list(set(SYMBOLS + dynamic_syms))
-    
-    await update.effective_message.reply_text(
-        f"📊 تعداد ارزهای کشف‌شده برای بررسی: {len(scan_list)} ارز\n"
-        f"(از این تعداد {len(dynamic_syms)} ارز پامپی/دامپی جدید کشف شد)\n"
-        "شروع تحلیل..."
     )
 
     btc_context = await asyncio.to_thread(fetch_btc_context, get_klines)
@@ -848,13 +780,9 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     blocked_by_news = 0
     registration_failed = 0
 
-    # ۳. اسکن لیست ترکیبی
-    for symbol in scan_list:
+    for symbol in SYMBOLS:
         try:
             result, blocked, note = await prepare_signal(symbol, btc_context)
-            
-            # ⚠️ توقف کوتاه برای جلوگیری از بلاک شدن IP توسط صرافی (Rate Limit)
-            await asyncio.sleep(0.5)
 
             if result is None:
                 continue
@@ -880,14 +808,14 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if found == 0:
         await update.effective_message.reply_text(
             f"⏳ هیچ سیگنال HIGH جدیدی برای ارسال پیدا نشد.\n"
-            f"🔍 تعداد ارزهای بررسی‌شده: {len(scan_list)}\n"
-            f"⛔ مسدودشده (AI/خبر/تکراری): {blocked_by_news}\n"
-            f"📌 ثبت ناموفق: {registration_failed}\n\n"
+            f"🔍 تعداد ارزهای بررسی‌شده: {len(SYMBOLS)}\n"
+            f"⛔ مسدودشده توسط خبر: {blocked_by_news}\n"
+            f"📌 ثبت ناموفق یا معامله تکراری: {registration_failed}\n\n"
             "جزئیات تشخیص در لاگ Belmo ثبت شد."
         )
 
 # ============================================================
-# AUTOMATIC SIGNAL SCANNER (UPDATED WITH DYNAMIC SCANNER)
+# AUTOMATIC SIGNAL SCANNER
 # ============================================================
 
 async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
@@ -896,31 +824,22 @@ async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
         return
 
     async with _scan_lock:
-        logger.info("Starting automatic market scan")
-
-        # ۱. دریافت ارزهای پامپی از API
-        dynamic_syms = await asyncio.to_thread(get_dynamic_symbols)
-        scan_list = list(set(SYMBOLS + dynamic_syms))
-        
-        logger.info("AUTO_SCAN | Target symbols: %s (Dynamic: %s)", len(scan_list), len(dynamic_syms))
+        logger.info("Starting automatic market scan across %s symbols", len(SYMBOLS))
 
         btc_context = await asyncio.to_thread(fetch_btc_context, get_klines)
 
         found = 0
         blocked_by_news = 0
 
-        for symbol in scan_list:
+        for symbol in SYMBOLS:
             try:
                 result, blocked, note = await prepare_signal(symbol, btc_context)
-
-                # توقف کوتاه برای جلوگیری از بلاک شدن
-                await asyncio.sleep(0.5)
 
                 if result is None:
                     continue
                 if blocked:
                     blocked_by_news += 1
-                    logger.warning("AUTO_SIGNAL_BLOCKED | %s | Reason=%s", symbol, note)
+                    logger.warning("AUTO_SIGNAL_BLOCKED_BY_NEWS | %s", symbol)
                     continue
                 if not is_valid_high_signal(result):
                     continue
@@ -930,8 +849,8 @@ async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
                     continue
 
                 found += 1
-                logger.info("NEW HIGH SIGNAL | %s | %s | Score=%s | Strategy=%s | AI=%s",
-                    symbol, result.get("direction"), result.get("score"), result.get("strategy"), result.get("_ai_confidence"))
+                logger.info("NEW HIGH SIGNAL | %s | %s | Score=%s | Strategy=%s",
+                    symbol, result.get("direction"), result.get("score"), result.get("strategy"))
 
                 chat_ids = context.application.bot_data.get("chat_ids", set())
                 for chat_id in list(chat_ids):
@@ -946,7 +865,7 @@ async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 logger.exception("Auto scan error %s", symbol)
 
-        logger.info("Automatic scan completed. New signals=%s | Blocked=%s", found, blocked_by_news)
+        logger.info("Automatic scan completed. New signals=%s | Blocked by news=%s", found, blocked_by_news)
 
 # ============================================================
 # TRACK OPEN TRADES
@@ -1456,6 +1375,115 @@ async def backtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
 # ============================================================
+# BTC TREND CHANGE ALERTS
+# ============================================================
+
+async def check_btc_trend_changes(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        open_trades = await asyncio.to_thread(get_open_trades)
+        if not open_trades:
+            return
+        
+        btc_context = await asyncio.to_thread(fetch_btc_context, get_klines)
+        current_h4 = btc_context.get("h4") or "RANGE"
+        current_h1 = btc_context.get("h1") or "RANGE"
+        current_adx_h1 = float(btc_context.get("adx_h1") or 0.0)
+        
+        chat_ids = context.application.bot_data.get("chat_ids", set())
+        if not chat_ids:
+            return
+        
+        for trade in open_trades:
+            if trade.get("trend_change_alerted"):
+                continue
+            
+            direction = str(trade.get("direction", "")).upper()
+            if direction not in ("LONG", "SHORT"):
+                continue
+            
+            expected = "BULLISH" if direction == "LONG" else "BEARISH"
+            entry_trend = str(trade.get("btc_trend_at_entry", "UNKNOWN"))
+            
+            h1_flipped = (
+                current_h1 in ("BULLISH", "BEARISH")
+                and current_h1 != expected
+                and current_adx_h1 >= 22
+            )
+            changed_from_entry = (
+                entry_trend in ("BULLISH", "BEARISH")
+                and current_h1 in ("BULLISH", "BEARISH")
+                and entry_trend != current_h1
+            )
+            
+            if not (h1_flipped or changed_from_entry):
+                continue
+            
+            symbol = trade.get("symbol", "UNKNOWN")
+            entry_price = trade.get("entry")
+            current_sl = trade.get("sl")
+            score = trade.get("score", 0)
+            strategy_name = trade.get("strategy", "UNKNOWN")
+            entry_time = str(trade.get("created_at", ""))[:16].replace("T", " ")
+            
+            warning_level = "🔴 بالا" if h1_flipped else "🟡 متوسط"
+            
+            message = (
+                f"🚨 <b>هشدار تغییر روند بیت‌کوین</b>\n\n"
+                f"🪙 <b>{safe_text(symbol)}</b> ({safe_text(direction)})\n"
+                f"🧠 استراتژی: {safe_text(strategy_name)}\n"
+                f"⭐ امتیاز: {score}\n"
+                f"🕐 زمان ورود: {entry_time}\n\n"
+                f"📌 Entry: {display_number(entry_price)}\n"
+                f"🛑 SL فعلی: {display_number(current_sl)}\n\n"
+                f"₿ <b>وضعیت بیت‌کوین:</b>\n"
+                f"   • هنگام ورود: <b>{safe_text(entry_trend)}</b>\n"
+                f"   • روند 4H فعلی: <b>{safe_text(current_h4)}</b>\n"
+                f"   • روند 1H فعلی: <b>{safe_text(current_h1)}</b>\n"
+                f"   • ADX 1H: {current_adx_h1:.2f}\n\n"
+                f"⚠️ سطح هشدار: <b>{warning_level}</b>\n\n"
+            )
+            
+            if direction == "SHORT":
+                message += (
+                    f"📉 ربات یک شورت (فروش) گرفته بود، اما بیت‌کوین الان "
+                    f"<b>{safe_text(current_h1)}</b> شده است.\n"
+                    f"یعنی حرکت بازار در جهت مخالف معامله شماست.\n\n"
+                )
+            else:
+                message += (
+                    f"📈 ربات یک لانگ (خرید) گرفته بود، اما بیت‌کوین الان "
+                    f"<b>{safe_text(current_h1)}</b> شده است.\n"
+                    f"یعنی حرکت بازار در جهت مخالف معامله شماست.\n\n"
+                )
+            
+            message += (
+                f"💡 <b>توصیه:</b>\n"
+                f"• سود را بخشی ذخیره کنید (Partial Close)\n"
+                f"• SL را نزدیک‌تر کنید\n"
+                f"• یا اگر SL در سود است، به Breakeven منتقل کنید"
+            )
+            
+            for chat_id in list(chat_ids):
+                try:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=message,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    logger.exception("BTC alert send error for chat %s", chat_id)
+            
+            await asyncio.to_thread(mark_trend_alert, trade.get("id"))
+            
+            logger.warning(
+                "BTC_TREND_ALERT | %s | %s | Entry=%s | Current=%s | ADX=%.1f",
+                symbol, direction, entry_trend, current_h1, current_adx_h1,
+            )
+    
+    except Exception:
+        logger.exception("BTC trend change check error")
+
+# ============================================================
 # SIGNAL TIMEOUT CHECKER
 # ============================================================
 
@@ -1606,207 +1634,6 @@ async def check_signal_timeouts(context: ContextTypes.DEFAULT_TYPE):
         logger.info("TIMEOUT | closed %d trade(s) due to timeout", closed_count)
 
 # ============================================================
-# BTC TREND CHANGE ALERTS
-# ============================================================
-
-async def check_btc_trend_changes(context: ContextTypes.DEFAULT_TYPE):
-    try:
-        open_trades = await asyncio.to_thread(get_open_trades)
-        if not open_trades:
-            return
-        
-        btc_context = await asyncio.to_thread(fetch_btc_context, get_klines)
-        current_h4 = btc_context.get("h4") or "RANGE"
-        current_h1 = btc_context.get("h1") or "RANGE"
-        current_adx_h1 = float(btc_context.get("adx_h1") or 0.0)
-        
-        chat_ids = context.application.bot_data.get("chat_ids", set())
-        if not chat_ids:
-            return
-        
-        for trade in open_trades:
-            if trade.get("trend_change_alerted"):
-                continue
-            
-            direction = str(trade.get("direction", "")).upper()
-            if direction not in ("LONG", "SHORT"):
-                continue
-            
-            expected = "BULLISH" if direction == "LONG" else "BEARISH"
-            entry_trend = str(trade.get("btc_trend_at_entry", "UNKNOWN"))
-            
-            h1_flipped = (
-                current_h1 in ("BULLISH", "BEARISH")
-                and current_h1 != expected
-                and current_adx_h1 >= 22
-            )
-            changed_from_entry = (
-                entry_trend in ("BULLISH", "BEARISH")
-                and current_h1 in ("BULLISH", "BEARISH")
-                and entry_trend != current_h1
-            )
-            
-            if not (h1_flipped or changed_from_entry):
-                continue
-            
-            symbol = trade.get("symbol", "UNKNOWN")
-            entry_price = trade.get("entry")
-            current_sl = trade.get("sl")
-            score = trade.get("score", 0)
-            strategy_name = trade.get("strategy", "UNKNOWN")
-            entry_time = str(trade.get("created_at", ""))[:16].replace("T", " ")
-            
-            warning_level = "🔴 بالا" if h1_flipped else "🟡 متوسط"
-            
-            message = (
-                f"🚨 <b>هشدار تغییر روند بیت‌کوین</b>\n\n"
-                f"🪙 <b>{safe_text(symbol)}</b> ({safe_text(direction)})\n"
-                f"🧠 استراتژی: {safe_text(strategy_name)}\n"
-                f"⭐ امتیاز: {score}\n"
-                f"🕐 زمان ورود: {entry_time}\n\n"
-                f"📌 Entry: {display_number(entry_price)}\n"
-                f"🛑 SL فعلی: {display_number(current_sl)}\n\n"
-                f"₿ <b>وضعیت بیت‌کوین:</b>\n"
-                f"   • هنگام ورود: <b>{safe_text(entry_trend)}</b>\n"
-                f"   • روند 4H فعلی: <b>{safe_text(current_h4)}</b>\n"
-                f"   • روند 1H فعلی: <b>{safe_text(current_h1)}</b>\n"
-                f"   • ADX 1H: {current_adx_h1:.2f}\n\n"
-                f"⚠️ سطح هشدار: <b>{warning_level}</b>\n\n"
-            )
-            
-            if direction == "SHORT":
-                message += (
-                    f"📉 ربات یک شورت (فروش) گرفته بود، اما بیت‌کوین الان "
-                    f"<b>{safe_text(current_h1)}</b> شده است.\n"
-                    f"یعنی حرکت بازار در جهت مخالف معامله شماست.\n\n"
-                )
-            else:
-                message += (
-                    f"📈 ربات یک لانگ (خرید) گرفته بود، اما بیت‌کوین الان "
-                    f"<b>{safe_text(current_h1)}</b> شده است.\n"
-                    f"یعنی حرکت بازار در جهت مخالف معامله شماست.\n\n"
-                )
-            
-            message += (
-                f"💡 <b>توصیه:</b>\n"
-                f"• سود را بخشی ذخیره کنید (Partial Close)\n"
-                f"• SL را نزدیک‌تر کنید\n"
-                f"• یا اگر SL در سود است، به Breakeven منتقل کنید"
-            )
-            
-            for chat_id in list(chat_ids):
-                try:
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=message,
-                        parse_mode="HTML",
-                    )
-                except Exception:
-                    logger.exception("BTC alert send error for chat %s", chat_id)
-            
-            await asyncio.to_thread(mark_trend_alert, trade.get("id"))
-            
-            logger.warning(
-                "BTC_TREND_ALERT | %s | %s | Entry=%s | Current=%s | ADX=%.1f",
-                symbol, direction, entry_trend, current_h1, current_adx_h1,
-            )
-    
-    except Exception:
-        logger.exception("BTC trend change check error")
-
-
-# ============================================================
-# BTC SUPPORT/RESISTANCE ALERTS
-# ============================================================
-
-async def check_btc_sr_alerts(context: ContextTypes.DEFAULT_TYPE):
-    """Alert when BTC price approaches 4H or Daily support/resistance levels."""
-    try:
-        chat_ids = context.application.bot_data.get("chat_ids", set())
-        if not chat_ids:
-            return
-
-        btc_4h = await asyncio.to_thread(get_klines, "BTC-SWAP-USDT", "4h", 200)
-        btc_1d = await asyncio.to_thread(get_klines, "BTC-SWAP-USDT", "1d", 200)
-        if not btc_4h or not btc_1d:
-            logger.warning("BTC_SR_ALERT | candles unavailable")
-            return
-
-        current_price = await asyncio.to_thread(get_price, "BTC-SWAP-USDT")
-        if current_price is None:
-            return
-
-        levels_4h = get_sr_levels(btc_4h, lookback=150, num_levels=6)
-        levels_1d = get_sr_levels(btc_1d, lookback=150, num_levels=6)
-
-        atr_4h = atr(btc_4h, 14)
-        if atr_4h <= 0:
-            return
-        tolerance = atr_4h * 0.4
-
-        alerted = context.application.bot_data.setdefault("btc_sr_alerted", {})
-        now_ts = time.time()
-        alerted = {k: v for k, v in alerted.items() if now_ts - v < 4 * 3600}
-        context.application.bot_data["btc_sr_alerted"] = alerted
-
-        for timeframe, levels in [("4H", levels_4h), ("DAILY", levels_1d)]:
-            for lvl in levels:
-                level_price = lvl["price"]
-                level_type = lvl["type"]
-                strength = lvl["strength"]
-
-                if abs(current_price - level_price) > tolerance:
-                    continue
-
-                level_key = f"{timeframe}_{round(level_price, 0)}_{level_type}"
-                if level_key in alerted:
-                    continue
-                alerted[level_key] = now_ts
-
-                if level_type == "SUPPORT":
-                    emoji = "🟢"
-                    potential = "احتمال برگشت صعودی (LONG)"
-                elif level_type == "RESISTANCE":
-                    emoji = "🔴"
-                    potential = "احتمال برگشت نزولی (SHORT)"
-                else:
-                    emoji = "⚪"
-                    potential = "سطح مختلط"
-
-                distance = abs(current_price - level_price)
-                distance_pct = (distance / current_price) * 100 if current_price else 0
-
-                message = (
-                    f"⚠️ <b>هشدار رسیدن بیت‌کوین به حمایت/مقاومت</b>\n\n"
-                    f"₿ <b>BTC/USDT</b>\n"
-                    f"📊 تایم‌فریم: <b>{timeframe}</b>\n"
-                    f"{emoji} نوع سطح: <b>{level_type}</b>\n"
-                    f"💪 قدرت سطح: <b>{strength} برخورد</b>\n\n"
-                    f"💰 قیمت فعلی: <b>{current_price:,.2f}</b>\n"
-                    f"🎯 سطح: <b>{level_price:,.2f}</b>\n"
-                    f"📏 فاصله: {distance:,.2f} ({distance_pct:.2f}%)\n\n"
-                    f"{emoji} {potential}\n\n"
-                    f"💡 مراقب رفتار قیمت در این سطح باشید.\n"
-                    f"اگر سطح شکسته شد یا برگشت کرد، سیگنال ممکن است صادر شود."
-                )
-
-                for chat_id in list(chat_ids):
-                    try:
-                        await context.bot.send_message(
-                            chat_id=chat_id, text=message, parse_mode="HTML"
-                        )
-                    except Exception:
-                        logger.exception("BTC SR alert send error for chat %s", chat_id)
-
-                logger.warning(
-                    "BTC_SR_ALERT | %s | Level=%s | Type=%s | Strength=%s | Price=%s",
-                    timeframe, level_price, level_type, strength, current_price,
-                )
-
-    except Exception:
-        logger.exception("BTC SR alert check error")
-
-# ============================================================
 # /OPEN — list open trades
 # ============================================================
 
@@ -1843,45 +1670,6 @@ async def open_trades_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 # ============================================================
 # /CLOSE <id> — manual close
 # ============================================================
-async def test_api_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.effective_message.reply_text("⏳ در حال تست API توبیت...")
-    try:
-        r = requests.get(TOOBIT_TICKER_24H_URL, timeout=15)
-        data = r.json()
-        
-        text = f"📡 Status: {r.status_code}\n📦 Type: {type(data)}\n\n"
-        
-        items = []
-        if isinstance(data, list):
-            items = data
-            text += f"📊 Total items: {len(data)}\n"
-        elif isinstance(data, dict):
-            text += f"🔑 Keys: {list(data.keys())}\n"
-            for k in data:
-                if isinstance(data[k], list):
-                    items = data[k]
-                    text += f"📊 Length of '{k}': {len(items)}\n"
-                    break
-        
-        if items:
-            text += f"\n📝 First item keys:\n{list(items[0].keys())}\n\n"
-            text += f"🔍 First item:\n{str(items[0])[:500]}"
-            
-            # چک کردن تعداد ارزهای بالای ۷ درصد
-            count_7pct = 0
-            for item in items:
-                pct = item.get("priceChangePercent") or item.get("priceChange") or item.get("change") or 0
-                try:
-                    pct = float(pct)
-                    if abs(pct) >= 7.0: count_7pct += 1
-                except: pass
-            text += f"\n\n🔥 Above 7%: {count_7pct}"
-        else:
-            text += "\n❌ No list found in response."
-            
-        await msg.edit_text(text[:4000])
-    except Exception as e:
-        await msg.edit_text(f"❌ Error: {e}")
 async def close_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.effective_message.reply_text(
@@ -1892,6 +1680,7 @@ async def close_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # ID is a string like "BTC-SWAP-USDT_LONG_1730000000.123"
     trade_id = str(context.args[0]).strip().lstrip("#")
 
     open_trades = await asyncio.to_thread(get_open_trades)
@@ -1979,7 +1768,7 @@ def main():
         raise RuntimeError("BOT_TOKEN environment variable is missing.")
 
     logger.info("=" * 60)
-    logger.info("CryptoBot starting... [AI ENABLED]")
+    logger.info("CryptoBot starting...")
     logger.info("Symbols to scan: %s", len(SYMBOLS))
     logger.info("Automatic scan interval: %s seconds", AUTO_INTERVAL)
     logger.info("Tracker interval: %s seconds", TRACKER_INTERVAL)
@@ -1999,7 +1788,6 @@ def main():
     application = Application.builder().token(TOKEN).build()
 
     # ---- Commands ----
-    application.add_handler(CommandHandler("test_api", test_api_command))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("price", price))
     application.add_handler(CommandHandler("signal", signal))
@@ -2036,14 +1824,6 @@ def main():
         job_kwargs={"max_instances": 1, "coalesce": True},
     )
     logger.info("BTC trend change alert scheduled every 300 seconds")
-
-    application.job_queue.run_repeating(
-        check_btc_sr_alerts,
-        interval=180,
-        first=180,
-        job_kwargs={"max_instances": 1, "coalesce": True},
-    )
-    logger.info("BTC S/R proximity alert scheduled every 180 seconds")
 
     if TIMEOUT_ENABLED:
         application.job_queue.run_repeating(
